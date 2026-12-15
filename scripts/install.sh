@@ -206,7 +206,9 @@ if [[ "$NO_BUILD" == false ]]; then
 
     if ! command -v bpf-linker &>/dev/null; then
         info "Installing bpf-linker (this may take a few minutes)..."
-        as_build_user cargo install bpf-linker
+        # Pinned to the version CI and the build containers use. Newer
+        # releases need a system LLVM (llvm-config) and fail without one.
+        as_build_user cargo install --version 0.9.13 --locked bpf-linker
     fi
 
     info "Building agent (release)..."

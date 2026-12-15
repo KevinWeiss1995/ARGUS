@@ -2,6 +2,17 @@
 
 All notable changes are recorded here. Versions follow semver.
 
+## [Unreleased]
+
+### Fixed — eBPF setup installs the pinned `bpf-linker`
+
+`just setup-ebpf`, `scripts/install.sh` and `docs/hpc-build.md` ran
+`cargo install bpf-linker` without a version. That now resolves to
+0.13.0, which needs a system LLVM (`llvm-config`) and fails to install
+on a host without one, so the eBPF programs could not be built. All
+three now install 0.9.13, the version CI, the build containers and the
+Spack package already pin.
+
 ## [0.1.12] — 2026-12-14
 
 ### Fixed — small error counts no longer read as an anomaly (detection sensitivity)

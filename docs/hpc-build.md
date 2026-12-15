@@ -145,9 +145,13 @@ keeping the rest under Spack:
 ```bash
 rustup toolchain install nightly --profile minimal
 rustup component add rust-src --toolchain nightly
-cargo install bpf-linker
+cargo install --version 0.9.13 --locked bpf-linker
 cargo xtask build-ebpf --release
 ```
+
+The version is pinned on purpose: it is the one CI and the build containers
+use. Newer `bpf-linker` releases need a system LLVM (`llvm-config`) and fail
+to install without one.
 
 (Or skip the nightly altogether and use `--no-ebpf` mock mode for
 unprivileged testing.)

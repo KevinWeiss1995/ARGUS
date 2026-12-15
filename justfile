@@ -130,7 +130,9 @@ setup:
 setup-ebpf:
     rustup install nightly
     rustup component add rust-src --toolchain nightly
-    cargo install bpf-linker
+    # Pinned to the version CI and the build containers use. Newer releases
+    # need a system LLVM (llvm-config) and fail to install without one.
+    cargo install --version 0.9.13 --locked bpf-linker
     @echo "eBPF development environment ready."
 
 # Run security audit
