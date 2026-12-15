@@ -192,11 +192,13 @@ mod tests {
             base_dup += 30;
             pipeline.ingest(&ArgusEvent::HardwareCounter(HardwareCounterEvent {
                 timestamp_ns: 200_000_000,
+                device: String::new(),
                 port_num: 1,
                 counter: argus_common::HardwareCounter::HwRcvPkts(base_pkts),
             }));
             pipeline.ingest(&ArgusEvent::HardwareCounter(HardwareCounterEvent {
                 timestamp_ns: 200_000_000,
+                device: String::new(),
                 port_num: 1,
                 counter: argus_common::HardwareCounter::RxeDuplicateRequest(base_dup),
             }));

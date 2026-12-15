@@ -1,7 +1,6 @@
 //! Regression tests that drive the whole pipeline with synthetic sysfs
 //! counter series, one absolute counter reading per window, the same way
-//! live mode feeds it. Each test documents a failure found in review
-//! (see CHANGE.txt at the repo root).
+//! live mode feeds it. Each test pins down a failure found in review.
 
 use argus_agent::capabilities::FabricEnv;
 use argus_agent::config::DetectionConfig;
@@ -17,13 +16,19 @@ fn pipeline() -> Pipeline {
     Pipeline::with_fabric(4, FabricEnv::synthetic(), &config)
 }
 
-/// Feed one absolute counter reading for port 1.
-fn read_counter(p: &mut Pipeline, counter: HardwareCounter) {
+/// Feed one absolute counter reading for port 1 of `device`.
+fn read_counter_on(p: &mut Pipeline, device: &str, counter: HardwareCounter) {
     p.ingest(&ArgusEvent::HardwareCounter(HardwareCounterEvent {
         timestamp_ns: 1,
+        device: device.into(),
         port_num: 1,
         counter,
     }));
+}
+
+/// Feed one absolute counter reading for port 1 of a single-HCA node.
+fn read_counter(p: &mut Pipeline, counter: HardwareCounter) {
+    read_counter_on(p, "mlx5_0", counter);
 }
 
 /// Close the current window: evaluate, return (alerts, state), reset.
@@ -41,7 +46,7 @@ fn has_alert(alerts: &[Alert], kind: &str) -> bool {
 /// IB data counters are in 4-byte units: 250M units = 1 GB per window.
 const DATA_PER_WINDOW: u64 = 250_000_000;
 
-// CHANGE.txt #1: a job that ends cleanly must not look like a fault.
+// A job that ends cleanly must not look like a fault.
 // Before the fix this series raised `throughput_drop` CRITICAL in every idle
 // window and held the node in Critical indefinitely.
 #[test]
@@ -79,8 +84,8 @@ fn job_end_without_errors_stays_healthy() {
     }
 }
 
-// CHANGE.txt #1, other direction: a traffic collapse that comes with errors
-// is still reported.
+// The other direction: a traffic collapse that comes with errors is still
+// reported.
 #[test]
 fn traffic_collapse_with_errors_still_alerts() {
     let mut p = pipeline();
@@ -111,4 +116,47 @@ fn traffic_collapse_with_errors_still_alerts() {
         "throughput_drop must fire when errors accompany the drop"
     );
     assert!(left_healthy, "node must leave Healthy");
+}
+
+// Two HCAs that both have a port 1. Port numbers are only unique within a
+// device. Before the fix the two readings overwrote each other's baseline, so
+// an idle node reported the difference between their lifetime totals as new
+// errors and new traffic in every window, and went Critical.
+#[test]
+fn two_devices_with_the_same_port_number_do_not_mix() {
+    let mut p = pipeline();
+
+    // Lifetime totals differ between the devices; nothing is moving.
+    for w in 0..20 {
+        read_counter_on(&mut p, "mlx5_0", HardwareCounter::SymbolErrors(1000));
+        read_counter_on(
+            &mut p,
+            "mlx5_0",
+            HardwareCounter::PortRcvData(9_000_000_000),
+        );
+        read_counter_on(&mut p, "mlx5_1", HardwareCounter::SymbolErrors(0));
+        read_counter_on(&mut p, "mlx5_1", HardwareCounter::PortRcvData(5));
+
+        let d = &p.current_metrics().ib_counter_deltas;
+        assert_eq!(d.symbol_error_delta, 0, "window {w}: phantom symbol errors");
+        assert_eq!(d.throughput_bytes(), 0, "window {w}: phantom traffic");
+
+        let (alerts, state) = end_window(&mut p);
+        assert!(
+            alerts.is_empty(),
+            "window {w}: unexpected alerts {alerts:?}"
+        );
+        assert_eq!(state, HealthState::Healthy, "window {w}");
+    }
+
+    // Real errors on the second device only: the delta is exactly its own.
+    read_counter_on(&mut p, "mlx5_0", HardwareCounter::SymbolErrors(1000));
+    read_counter_on(
+        &mut p,
+        "mlx5_0",
+        HardwareCounter::PortRcvData(9_000_000_000),
+    );
+    read_counter_on(&mut p, "mlx5_1", HardwareCounter::SymbolErrors(3));
+    read_counter_on(&mut p, "mlx5_1", HardwareCounter::PortRcvData(5));
+    assert_eq!(p.current_metrics().ib_counter_deltas.symbol_error_delta, 3);
 }

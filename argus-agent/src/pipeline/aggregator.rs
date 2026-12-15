@@ -8,9 +8,11 @@ use crate::capabilities::sketches::DdSketch;
 pub struct Aggregator {
     metrics: AggregatedMetrics,
     num_cpus: u32,
-    /// Previous absolute counter values keyed by (port, counter_discriminant).
-    /// Used to compute deltas between windows.
-    prev_counters: HashMap<(u32, u8), u64>,
+    /// Previous absolute counter values, per device, keyed by
+    /// (port, counter_discriminant). Used to compute deltas between windows.
+    /// Port numbers are only unique within a device (two HCAs both have a
+    /// port 1), so the device name has to be part of the key.
+    prev_counters: HashMap<String, HashMap<(u32, u8), u64>>,
     /// Per-window completion latency sketch — fed by `CqCompletion` events.
     /// Provides p50/p95/p99/p999 to the CompletionLatency capability.
     cq_latency_sketch: DdSketch,
@@ -129,22 +131,28 @@ impl Aggregator {
                 self.cq_latency_sketch.insert(e.latency_ns as f64);
             }
             ArgusEvent::HardwareCounter(e) => {
-                self.ingest_hw_counter(e.port_num, &e.counter);
+                self.ingest_hw_counter(&e.device, e.port_num, &e.counter);
             }
         }
     }
 
-    fn ingest_hw_counter(&mut self, port: u32, counter: &HardwareCounter) {
+    fn ingest_hw_counter(&mut self, device: &str, port: u32, counter: &HardwareCounter) {
         let disc = counter_discriminant(counter);
         let current = counter_value(counter);
         let key = (port, disc);
 
-        let delta = if let Some(&prev) = self.prev_counters.get(&key) {
-            current.saturating_sub(prev)
+        // First reading of a counter only sets the baseline (delta 0).
+        // Looked up by `&str` so the device name is copied once per device,
+        // not once per reading.
+        let delta = if let Some(per_device) = self.prev_counters.get_mut(device) {
+            per_device
+                .insert(key, current)
+                .map_or(0, |prev| current.saturating_sub(prev))
         } else {
+            self.prev_counters
+                .insert(device.to_owned(), HashMap::from([(key, current)]));
             0
         };
-        self.prev_counters.insert(key, current);
 
         let d = &mut self.metrics.ib_counter_deltas;
         match counter {
@@ -350,6 +358,7 @@ mod tests {
         // First reading establishes baseline (delta = 0)
         agg.ingest(&ArgusEvent::HardwareCounter(HardwareCounterEvent {
             timestamp_ns: 1_000,
+            device: String::new(),
             port_num: 1,
             counter: HardwareCounter::SymbolErrors(100),
         }));
@@ -361,6 +370,7 @@ mod tests {
         // Second reading: delta = 110 - 100 = 10
         agg.ingest(&ArgusEvent::HardwareCounter(HardwareCounterEvent {
             timestamp_ns: 2_000,
+            device: String::new(),
             port_num: 1,
             counter: HardwareCounter::SymbolErrors(110),
         }));
@@ -379,6 +389,7 @@ mod tests {
         // Third reading: delta = 115 - 110 = 5
         agg.ingest(&ArgusEvent::HardwareCounter(HardwareCounterEvent {
             timestamp_ns: 3_000,
+            device: String::new(),
             port_num: 1,
             counter: HardwareCounter::SymbolErrors(115),
         }));
@@ -394,11 +405,13 @@ mod tests {
 
         agg.ingest(&ArgusEvent::HardwareCounter(HardwareCounterEvent {
             timestamp_ns: 1_000,
+            device: String::new(),
             port_num: 1,
             counter: HardwareCounter::LinkDowned(0),
         }));
         agg.ingest(&ArgusEvent::HardwareCounter(HardwareCounterEvent {
             timestamp_ns: 1_000,
+            device: String::new(),
             port_num: 2,
             counter: HardwareCounter::LinkDowned(0),
         }));
@@ -406,6 +419,7 @@ mod tests {
         // Port 1 link goes down
         agg.ingest(&ArgusEvent::HardwareCounter(HardwareCounterEvent {
             timestamp_ns: 2_000,
+            device: String::new(),
             port_num: 1,
             counter: HardwareCounter::LinkDowned(1),
         }));
@@ -414,9 +428,55 @@ mod tests {
         // Port 2 also goes down — deltas accumulate across ports
         agg.ingest(&ArgusEvent::HardwareCounter(HardwareCounterEvent {
             timestamp_ns: 2_000,
+            device: String::new(),
             port_num: 2,
             counter: HardwareCounter::LinkDowned(2),
         }));
         assert_eq!(agg.current_metrics().ib_counter_deltas.link_downed_delta, 3);
+    }
+
+    fn symbol_errors(device: &str, value: u64) -> ArgusEvent {
+        ArgusEvent::HardwareCounter(HardwareCounterEvent {
+            timestamp_ns: 1_000,
+            device: device.into(),
+            port_num: 1,
+            counter: HardwareCounter::SymbolErrors(value),
+        })
+    }
+
+    #[test]
+    fn hw_counter_same_port_number_on_two_devices() {
+        let mut agg = Aggregator::new(4);
+
+        // Two HCAs, both with a port 1. Their lifetime totals differ and
+        // neither moves. Read in the same order every window, as live mode
+        // does.
+        for window in 0..5 {
+            agg.ingest(&symbol_errors("mlx5_0", 1000));
+            agg.ingest(&symbol_errors("mlx5_1", 0));
+            assert_eq!(
+                agg.current_metrics().ib_counter_deltas.symbol_error_delta,
+                0,
+                "window {window}: idle counters must give a zero delta"
+            );
+            agg.reset();
+        }
+
+        // Only the second device takes errors: the delta is exactly its own.
+        agg.ingest(&symbol_errors("mlx5_0", 1000));
+        agg.ingest(&symbol_errors("mlx5_1", 7));
+        assert_eq!(
+            agg.current_metrics().ib_counter_deltas.symbol_error_delta,
+            7
+        );
+        agg.reset();
+
+        // Both move: deltas from different devices add up.
+        agg.ingest(&symbol_errors("mlx5_0", 1002));
+        agg.ingest(&symbol_errors("mlx5_1", 10));
+        assert_eq!(
+            agg.current_metrics().ib_counter_deltas.symbol_error_delta,
+            5
+        );
     }
 }

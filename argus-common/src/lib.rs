@@ -112,6 +112,12 @@ pub struct CqCompletionEvent {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct HardwareCounterEvent {
     pub timestamp_ns: u64,
+    /// RDMA device the counter belongs to (e.g. `mlx5_0`). Port numbers are
+    /// only unique within a device, so a counter is identified by device,
+    /// port and kind together. Empty in events recorded before this field
+    /// existed and in synthetic events that model a single device.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub device: String,
     pub port_num: u32,
     pub counter: HardwareCounter,
 }
@@ -616,5 +622,35 @@ mod tests {
             opcode: 0,
         });
         assert_eq!(event.event_type_name(), "cq_completion");
+    }
+
+    #[test]
+    fn hardware_counter_event_without_device_still_parses() {
+        // Shape of every counter event in the scenario files written before
+        // the `device` field existed.
+        let json =
+            r#"{"HardwareCounter":{"timestamp_ns":1,"port_num":1,"counter":{"SymbolErrors":5}}}"#;
+        let event: ArgusEvent = serde_json::from_str(json).unwrap();
+        let ArgusEvent::HardwareCounter(e) = &event else {
+            panic!("wrong variant: {event:?}");
+        };
+        assert_eq!(e.device, "");
+        assert_eq!(e.port_num, 1);
+        // An empty device is not written back out, so old files round-trip.
+        assert_eq!(serde_json::to_string(&event).unwrap(), json);
+    }
+
+    #[test]
+    fn hardware_counter_event_device_roundtrip() {
+        let event = ArgusEvent::HardwareCounter(HardwareCounterEvent {
+            timestamp_ns: 1,
+            device: "mlx5_1".into(),
+            port_num: 1,
+            counter: HardwareCounter::SymbolErrors(5),
+        });
+        let json = serde_json::to_string(&event).unwrap();
+        assert!(json.contains(r#""device":"mlx5_1""#), "{json}");
+        let back: ArgusEvent = serde_json::from_str(&json).unwrap();
+        assert_eq!(event, back);
     }
 }
