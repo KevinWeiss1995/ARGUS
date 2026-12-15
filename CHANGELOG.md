@@ -2,6 +2,25 @@
 
 All notable changes are recorded here. Versions follow semver.
 
+## [Unreleased]
+
+### Changed — a port that stays down keeps the node unhealthy (detection sensitivity)
+
+Error counters only move when something happens, so a link that went
+down and stayed down showed one `link_downed` increment and then
+nothing: the node was DEGRADED for about a minute and then HEALTHY with
+the link still down. The agent now reads each port's sysfs `state` once
+per window. A port counts as monitored once it has been seen ACTIVE
+since the agent started. While a monitored port is not ACTIVE,
+`RdmaLinkDegradationRule` raises DEGRADED, or CRITICAL when no
+monitored port is left ACTIVE, for as long as that lasts. On a
+single-port node a pulled cable gives CRITICAL from the fourth window
+on; on a dual-rail node one dead rail gives DEGRADED. A port that has
+never been ACTIVE since start (unused, unplugged) is ignored, so a
+port that is already down when the agent starts is not reported. The
+alert message starts with "Port not active" and names the device, the
+port and its state. `/status` gains an `ib_port_states` list.
+
 ## [0.1.10] — 2026-12-14 (production stabilization pass)
 
 ### Fixed — systemd watchdog killed the daemon every 120 seconds

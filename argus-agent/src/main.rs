@@ -395,6 +395,7 @@ fn run_live_mode(
             for hw_event in hw_reader.read_all() {
                 pipeline.ingest(&hw_event);
             }
+            pipeline.set_ib_port_states(hw_reader.read_port_states());
 
             let alerts = pipeline.evaluate();
 
@@ -623,6 +624,7 @@ async fn run_event_mode(
                 for hw_event in reader.read_all() {
                     pipeline.ingest(&hw_event);
                 }
+                pipeline.set_ib_port_states(reader.read_port_states());
             }
 
             let alerts = pipeline.evaluate();

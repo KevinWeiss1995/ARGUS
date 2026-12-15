@@ -5,7 +5,9 @@
 use argus_agent::capabilities::FabricEnv;
 use argus_agent::config::DetectionConfig;
 use argus_agent::pipeline::Pipeline;
-use argus_common::{Alert, ArgusEvent, HardwareCounter, HardwareCounterEvent, HealthState};
+use argus_common::{
+    Alert, ArgusEvent, HardwareCounter, HardwareCounterEvent, HealthState, IbPortState,
+};
 
 /// Pipeline with a fixed CPU count so results do not depend on the host.
 fn pipeline() -> Pipeline {
@@ -214,4 +216,119 @@ fn steady_low_level_symbol_errors_stay_degraded() {
     }
     let healthy_at = healthy_at.expect("node never recovered after the errors stopped");
     assert!(healthy_at <= 40, "recovery took {healthy_at} clean windows");
+}
+
+/// Link state of port 1 of `device`, as the sysfs reader reports it.
+fn port_state(device: &str, active: bool) -> IbPortState {
+    IbPortState {
+        device: device.into(),
+        port: 1,
+        active,
+        state: if active { "4: ACTIVE" } else { "1: DOWN" }.into(),
+    }
+}
+
+// A cable is pulled on an idle node and stays out. The only counter that
+// moves is `link_downed`, once. Before the fix the node was Degraded for 22
+// windows and then Healthy with the link still down.
+#[test]
+fn link_that_goes_down_and_stays_down_stays_critical() {
+    let mut p = pipeline();
+
+    for w in 0..20 {
+        read_counter(&mut p, HardwareCounter::LinkDowned(0));
+        read_counter(&mut p, HardwareCounter::PortRcvData(0));
+        p.set_ib_port_states(vec![port_state("mlx5_0", true)]);
+        let (alerts, state) = end_window(&mut p);
+        assert!(alerts.is_empty(), "window {w}: {alerts:?}");
+        assert_eq!(state, HealthState::Healthy, "window {w}");
+    }
+
+    // Link drops: one increment, then every counter stands still.
+    for w in 0..400 {
+        read_counter(&mut p, HardwareCounter::LinkDowned(1));
+        read_counter(&mut p, HardwareCounter::PortRcvData(0));
+        p.set_ib_port_states(vec![port_state("mlx5_0", false)]);
+        let (alerts, state) = end_window(&mut p);
+        assert!(
+            has_alert(&alerts, "rdma_link_degradation"),
+            "down window {w}: no alert while the port is down"
+        );
+        // Healthy -> Degraded -> Critical takes the state machine 3 windows.
+        if w >= 3 {
+            assert_eq!(
+                state,
+                HealthState::Critical,
+                "down window {w}: the only port is down"
+            );
+        }
+    }
+
+    // Cable back in: the node recovers and stays recovered.
+    let mut healthy_at = None;
+    for w in 0..80 {
+        read_counter(&mut p, HardwareCounter::LinkDowned(1));
+        read_counter(&mut p, HardwareCounter::PortRcvData(0));
+        p.set_ib_port_states(vec![port_state("mlx5_0", true)]);
+        let (_, state) = end_window(&mut p);
+        if state == HealthState::Healthy {
+            healthy_at.get_or_insert(w);
+        } else {
+            assert!(healthy_at.is_none(), "window {w}: left Healthy again");
+        }
+    }
+    let healthy_at = healthy_at.expect("node never recovered after the link returned");
+    assert!(healthy_at <= 40, "recovery took {healthy_at} windows");
+}
+
+// Dual-rail node: one rail drops, the other keeps working. The node must
+// show the loss for as long as it lasts, but one working rail is not
+// Critical.
+#[test]
+fn one_rail_down_of_two_stays_degraded() {
+    let mut p = pipeline();
+
+    for w in 0..20 {
+        read_counter_on(&mut p, "mlx5_0", HardwareCounter::LinkDowned(0));
+        read_counter_on(&mut p, "mlx5_1", HardwareCounter::LinkDowned(0));
+        p.set_ib_port_states(vec![port_state("mlx5_0", true), port_state("mlx5_1", true)]);
+        let (_, state) = end_window(&mut p);
+        assert_eq!(state, HealthState::Healthy, "window {w}");
+    }
+
+    for w in 0..400 {
+        read_counter_on(&mut p, "mlx5_0", HardwareCounter::LinkDowned(0));
+        read_counter_on(&mut p, "mlx5_1", HardwareCounter::LinkDowned(1));
+        p.set_ib_port_states(vec![
+            port_state("mlx5_0", true),
+            port_state("mlx5_1", false),
+        ]);
+        let (_, state) = end_window(&mut p);
+        assert_ne!(
+            state,
+            HealthState::Critical,
+            "down window {w}: one rail is still up"
+        );
+        if w >= 2 {
+            assert_eq!(state, HealthState::Degraded, "down window {w}");
+        }
+    }
+}
+
+// A port that is down when the agent starts and never comes up (unused
+// second port, no cable) must not hold the node unhealthy.
+#[test]
+fn port_that_was_never_active_is_ignored() {
+    let mut p = pipeline();
+    for w in 0..100 {
+        read_counter_on(&mut p, "mlx5_0", HardwareCounter::LinkDowned(0));
+        read_counter_on(&mut p, "mlx5_1", HardwareCounter::LinkDowned(0));
+        p.set_ib_port_states(vec![
+            port_state("mlx5_0", true),
+            port_state("mlx5_1", false),
+        ]);
+        let (alerts, state) = end_window(&mut p);
+        assert!(alerts.is_empty(), "window {w}: {alerts:?}");
+        assert_eq!(state, HealthState::Healthy, "window {w}");
+    }
 }

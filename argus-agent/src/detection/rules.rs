@@ -1,5 +1,5 @@
 use argus_common::{AggregatedMetrics, Alert, AlertKind, Capability, HealthState};
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 /// A detection rule evaluates aggregated metrics and optionally produces an alert.
 ///
@@ -171,6 +171,13 @@ impl DetectionRule for RdmaLatencySpikeRule {
 // it. A last layer therefore looks at persistence: hard errors in at least
 // `sustained_min_windows` of the last `sustained_span_windows` windows raise
 // DEGRADED, whatever the count. That layer never raises CRITICAL.
+//
+// Counters also say nothing once a port is down: `link_downed` moves once
+// and then every counter stands still. So the rule also reads the port
+// states. A port counts as monitored once it has been seen ACTIVE; while a
+// monitored port is not ACTIVE the rule raises DEGRADED, or CRITICAL when no
+// monitored port is left ACTIVE. A port that has never been ACTIVE since the
+// agent started (unused, unplugged) is ignored.
 // ---------------------------------------------------------------------------
 
 /// Internal state tracking cable health progression.
@@ -206,6 +213,8 @@ pub struct RdmaLinkDegradationRule {
     sustained_span_windows: usize,
     /// Windows with hard errors, out of the span, that count as sustained.
     sustained_min_windows: usize,
+    /// Ports seen ACTIVE at least once since start: device -> port numbers.
+    ports_seen_active: BTreeMap<String, BTreeSet<u32>>,
 }
 
 impl RdmaLinkDegradationRule {
@@ -225,7 +234,62 @@ impl RdmaLinkDegradationRule {
             recent_hard_error_windows: VecDeque::new(),
             sustained_span_windows: 20,
             sustained_min_windows: 10,
+            ports_seen_active: BTreeMap::new(),
         }
+    }
+
+    /// Alert while a port that has been ACTIVE before is not ACTIVE now.
+    ///
+    /// DEGRADED while at least one monitored port is still ACTIVE, CRITICAL
+    /// when none is. Returns `None` when no port state was read.
+    fn port_state_alert(&mut self, metrics: &AggregatedMetrics) -> Option<Alert> {
+        let mut down = Vec::new();
+        for p in &metrics.ib_port_states {
+            let seen_active = self
+                .ports_seen_active
+                .get(p.device.as_str())
+                .is_some_and(|ports| ports.contains(&p.port));
+            if p.active {
+                if !seen_active {
+                    self.ports_seen_active
+                        .entry(p.device.clone())
+                        .or_default()
+                        .insert(p.port);
+                }
+            } else if seen_active {
+                down.push(p);
+            }
+        }
+        if down.is_empty() {
+            return None;
+        }
+
+        let monitored: usize = self.ports_seen_active.values().map(BTreeSet::len).sum();
+        let severity = if down.len() >= monitored {
+            HealthState::Critical
+        } else {
+            HealthState::Degraded
+        };
+        let names: Vec<String> = down
+            .iter()
+            .map(|p| format!("{} port {} ({})", p.device, p.port, p.state))
+            .collect();
+        let d = &metrics.ib_counter_deltas;
+        Some(Alert {
+            timestamp_ns: metrics.window_end_ns,
+            kind: AlertKind::RdmaLinkDegradation {
+                symbol_error_delta: d.symbol_error_delta,
+                link_downed_delta: d.link_downed_delta,
+                rcv_error_delta: d.port_rcv_errors_delta,
+                xmit_discard_delta: d.port_xmit_discards_delta,
+            },
+            severity,
+            message: format!(
+                "Port not active: {}; {} of {monitored} monitored ports down",
+                names.join(", "),
+                down.len()
+            ),
+        })
     }
 
     /// Record whether this window had hard errors and return how many of the
@@ -308,6 +372,32 @@ impl DetectionRule for RdmaLinkDegradationRule {
     }
 
     fn evaluate_mut(&mut self, metrics: &AggregatedMetrics) -> Option<Alert> {
+        // Both run every window: each keeps state that must see every window.
+        let port_alert = self.port_state_alert(metrics);
+        let counter_alert = self.counter_alert(metrics);
+
+        // One alert per rule. The port alert names the port and lasts as long
+        // as the port is down, so it wins unless the counters say CRITICAL
+        // and the port state only says DEGRADED.
+        match (port_alert, counter_alert) {
+            (Some(port), Some(counter)) => {
+                if counter.severity == HealthState::Critical
+                    && port.severity != HealthState::Critical
+                {
+                    Some(counter)
+                } else {
+                    Some(port)
+                }
+            }
+            (port, counter) => port.or(counter),
+        }
+    }
+}
+
+impl RdmaLinkDegradationRule {
+    /// The counter-based layers: link down and recovery events, error
+    /// budget, rate ceiling, z-score and persistence.
+    fn counter_alert(&mut self, metrics: &AggregatedMetrics) -> Option<Alert> {
         let d = &metrics.ib_counter_deltas;
         let ts = metrics.window_end_ns;
 
@@ -2010,6 +2100,154 @@ mod tests {
             } else {
                 assert!(alert.is_none(), "clean window {clean}: {alert:?}");
             }
+        }
+    }
+
+    // --- Link degradation: port state layer ---
+
+    fn port_state(device: &str, port: u32, active: bool) -> argus_common::IbPortState {
+        argus_common::IbPortState {
+            device: device.into(),
+            port,
+            active,
+            state: if active { "4: ACTIVE" } else { "1: DOWN" }.into(),
+        }
+    }
+
+    /// An idle window (no counter moves) with the given port states.
+    fn ports_window(states: &[argus_common::IbPortState]) -> AggregatedMetrics {
+        AggregatedMetrics {
+            ib_port_states: states.to_vec(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn link_degradation_port_never_active_is_ignored() {
+        // An unused or unplugged port: down from the first window on.
+        let mut rule = RdmaLinkDegradationRule::default();
+        let window = ports_window(&[
+            port_state("mlx5_0", 1, true),
+            port_state("mlx5_0", 2, false),
+        ]);
+        for w in 0..300 {
+            assert!(rule.evaluate_mut(&window).is_none(), "window {w}");
+        }
+    }
+
+    #[test]
+    fn link_degradation_only_port_down_is_critical_until_it_returns() {
+        let mut rule = RdmaLinkDegradationRule::default();
+        let up = ports_window(&[port_state("mlx5_0", 1, true)]);
+        let down = ports_window(&[port_state("mlx5_0", 1, false)]);
+        for _ in 0..20 {
+            assert!(rule.evaluate_mut(&up).is_none());
+        }
+        // No counter moves after the port went down. The alert must not fade.
+        for w in 0..1000 {
+            let alert = rule
+                .evaluate_mut(&down)
+                .unwrap_or_else(|| panic!("window {w}: port is down but no alert"));
+            assert_eq!(alert.severity, HealthState::Critical, "window {w}");
+            assert!(
+                alert.message.contains("mlx5_0 port 1 (1: DOWN)"),
+                "{}",
+                alert.message
+            );
+            assert!(alert.message.contains("1 of 1"), "{}", alert.message);
+        }
+        for w in 0..20 {
+            assert!(rule.evaluate_mut(&up).is_none(), "window {w} after return");
+        }
+    }
+
+    #[test]
+    fn link_degradation_one_of_two_ports_down_is_degraded() {
+        let mut rule = RdmaLinkDegradationRule::default();
+        let both_up = ports_window(&[port_state("mlx5_0", 1, true), port_state("mlx5_1", 1, true)]);
+        let one_down = ports_window(&[
+            port_state("mlx5_0", 1, true),
+            port_state("mlx5_1", 1, false),
+        ]);
+        let both_down = ports_window(&[
+            port_state("mlx5_0", 1, false),
+            port_state("mlx5_1", 1, false),
+        ]);
+        for _ in 0..5 {
+            assert!(rule.evaluate_mut(&both_up).is_none());
+        }
+
+        for w in 0..300 {
+            let alert = rule.evaluate_mut(&one_down).expect("one rail is down");
+            assert_eq!(alert.severity, HealthState::Degraded, "window {w}");
+            assert!(alert.message.contains("mlx5_1 port 1"), "{}", alert.message);
+            assert!(!alert.message.contains("mlx5_0"), "{}", alert.message);
+            assert!(alert.message.contains("1 of 2"), "{}", alert.message);
+        }
+
+        let alert = rule.evaluate_mut(&both_down).expect("both rails are down");
+        assert_eq!(alert.severity, HealthState::Critical);
+        assert!(alert.message.contains("2 of 2"), "{}", alert.message);
+
+        let alert = rule
+            .evaluate_mut(&one_down)
+            .expect("one rail is still down");
+        assert_eq!(alert.severity, HealthState::Degraded);
+        assert!(rule.evaluate_mut(&both_up).is_none());
+    }
+
+    #[test]
+    fn link_degradation_same_port_number_on_another_device_is_its_own_port() {
+        // Only mlx5_0 port 1 was ever active. mlx5_1 port 1 being down must
+        // not count as a monitored port going down.
+        let mut rule = RdmaLinkDegradationRule::default();
+        let window = ports_window(&[
+            port_state("mlx5_0", 1, true),
+            port_state("mlx5_1", 1, false),
+        ]);
+        for w in 0..50 {
+            assert!(rule.evaluate_mut(&window).is_none(), "window {w}");
+        }
+    }
+
+    #[test]
+    fn link_degradation_counter_critical_outranks_port_degraded() {
+        let mut rule = RdmaLinkDegradationRule::default();
+        let both_up = ports_window(&[port_state("mlx5_0", 1, true), port_state("mlx5_1", 1, true)]);
+        rule.evaluate_mut(&both_up);
+
+        // One rail down (DEGRADED) while the other reports link recovery
+        // (CRITICAL from the counters): the more severe alert is kept.
+        let mut window = ports_window(&[
+            port_state("mlx5_0", 1, true),
+            port_state("mlx5_1", 1, false),
+        ]);
+        window.ib_counter_deltas.link_error_recovery_delta = 2;
+        let alert = rule.evaluate_mut(&window).expect("must alert");
+        assert_eq!(alert.severity, HealthState::Critical);
+        assert!(
+            !alert.message.starts_with("Port not active"),
+            "{}",
+            alert.message
+        );
+
+        // Without the counter event the port alert is back.
+        window.ib_counter_deltas.link_error_recovery_delta = 0;
+        let alert = rule.evaluate_mut(&window).expect("must alert");
+        assert_eq!(alert.severity, HealthState::Degraded);
+        assert!(
+            alert.message.starts_with("Port not active"),
+            "{}",
+            alert.message
+        );
+    }
+
+    #[test]
+    fn link_degradation_without_port_states_is_unchanged() {
+        // Mock and replay modes feed no port states.
+        let mut rule = RdmaLinkDegradationRule::default();
+        for w in 0..50 {
+            assert!(rule.evaluate_mut(&link_window(0)).is_none(), "window {w}");
         }
     }
 

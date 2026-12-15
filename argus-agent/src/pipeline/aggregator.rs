@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 
-use argus_common::{AggregatedMetrics, ArgusEvent, HardwareCounter, IbPortIdle};
+use argus_common::{AggregatedMetrics, ArgusEvent, HardwareCounter, IbPortIdle, IbPortState};
 
 use crate::capabilities::sketches::DdSketch;
 
@@ -299,6 +299,12 @@ impl Aggregator {
     /// the order of the supplied list is preserved in the published metrics.
     /// Tracked ports the caller didn't enumerate are appended afterwards so
     /// they remain visible.
+    /// Attach this window's port link states to the metrics. Call before
+    /// `evaluate`; `reset` clears them with the rest of the window.
+    pub fn set_ib_port_states(&mut self, states: Vec<IbPortState>) {
+        self.metrics.ib_port_states = states;
+    }
+
     pub fn set_ib_port_idle(&mut self, discovered: &[(String, u32)]) {
         let mut idle_list: Vec<IbPortIdle> = Vec::with_capacity(self.port_idle_seconds.len());
         for (device, port) in discovered {

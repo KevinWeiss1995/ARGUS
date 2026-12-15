@@ -455,6 +455,29 @@ pub struct AggregatedMetrics {
     /// from "monitoring offline."
     #[serde(default)]
     pub ib_port_idle: Vec<IbPortIdle>,
+    /// Link state of every discovered IB port, read from sysfs once per
+    /// window before evaluation. Empty when no port state was read (mock and
+    /// replay modes, hosts without IB ports).
+    #[serde(default)]
+    pub ib_port_states: Vec<IbPortState>,
+}
+
+/// Link state of one IB port for one window, from
+/// `/sys/class/infiniband/<device>/ports/<port>/state`.
+///
+/// Error counters only move when something happens, so a port that goes down
+/// and stays down shows one `link_downed` increment and then nothing. The
+/// state is what says the port is still down.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IbPortState {
+    pub device: String,
+    pub port: u32,
+    /// True when the logical port state is ACTIVE (4), the only state in
+    /// which the port carries traffic.
+    pub active: bool,
+    /// The state as the kernel prints it, e.g. `4: ACTIVE` or `1: DOWN`.
+    /// `unreadable` when the file could not be read.
+    pub state: String,
 }
 
 /// Per-port idle snapshot for surfaces like /status and Prometheus gauges.

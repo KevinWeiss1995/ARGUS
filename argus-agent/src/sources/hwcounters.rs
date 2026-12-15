@@ -4,7 +4,7 @@
 //! and /sys/class/infiniband/*/ports/*/`hw_counters`/* (rxe, mlx5, etc.).
 //! Works on any Linux with IB or Soft-RoCE, no eBPF needed.
 
-use argus_common::{ArgusEvent, HardwareCounter, HardwareCounterEvent};
+use argus_common::{ArgusEvent, HardwareCounter, HardwareCounterEvent, IbPortState};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
@@ -71,6 +71,8 @@ struct IbPort {
     device_type: DeviceType,
     counter_dir: Option<PathBuf>,
     hw_counter_dir: Option<PathBuf>,
+    /// `<port>/state`: the logical link state, e.g. `4: ACTIVE`.
+    state_file: PathBuf,
 }
 
 /// Maps a sysfs counter filename to its typed `HardwareCounter` constructor.
@@ -151,6 +153,15 @@ fn read_counter(dir: &Path, filename: &str) -> Option<u64> {
         .and_then(|s| s.trim().parse::<u64>().ok())
 }
 
+/// True for the sysfs port state `4: ACTIVE`. The kernel prints the numeric
+/// `ib_port_state` value, a colon and its name; only the number is compared.
+fn port_state_is_active(state: &str) -> bool {
+    state
+        .split(':')
+        .next()
+        .is_some_and(|number| number.trim() == "4")
+}
+
 impl HwCounterReader {
     /// Scan /sys/class/infiniband for available ports.
     #[must_use]
@@ -195,6 +206,7 @@ impl HwCounterReader {
                                     device_type,
                                     counter_dir: has_counters.then_some(counter_dir),
                                     hw_counter_dir: has_hw_counters.then_some(hw_counter_dir),
+                                    state_file: port_entry.path().join("state"),
                                 });
                             }
                         }
@@ -211,6 +223,28 @@ impl HwCounterReader {
             ports,
             last_absolute: std::sync::Mutex::new(HashMap::new()),
         }
+    }
+
+    /// Read the link state of every discovered port.
+    ///
+    /// A state file that cannot be read is reported as not active with the
+    /// state text `unreadable`: the port is not usable either way (the
+    /// device was removed or its driver unloaded).
+    #[must_use]
+    pub fn read_port_states(&self) -> Vec<IbPortState> {
+        self.ports
+            .iter()
+            .map(|port| {
+                let state = std::fs::read_to_string(&port.state_file)
+                    .map_or_else(|_| "unreadable".to_string(), |text| text.trim().to_string());
+                IbPortState {
+                    device: port.device.clone(),
+                    port: port.port_num,
+                    active: port_state_is_active(&state),
+                    state,
+                }
+            })
+            .collect()
     }
 
     /// Read all important counters from all discovered ports.
@@ -432,5 +466,80 @@ mod tests {
                 ("mlx5_1".to_string(), 1, HardwareCounter::HwRcvPkts(55)),
             ]
         );
+    }
+
+    #[test]
+    fn port_state_active_means_state_4_only() {
+        assert!(port_state_is_active("4: ACTIVE"));
+        assert!(port_state_is_active("4"));
+        for state in [
+            "1: DOWN",
+            "2: INIT",
+            "3: ARMED",
+            "5: ACTIVE_DEFER",
+            "40: X",
+            "unreadable",
+            "",
+        ] {
+            assert!(!port_state_is_active(state), "{state:?}");
+        }
+    }
+
+    #[test]
+    fn port_states_are_read_from_each_port() {
+        let root = tempfile::tempdir().unwrap();
+        let ports = [("mlx5_0", 1, "4: ACTIVE\n"), ("mlx5_0", 2, "1: DOWN\n")];
+        for (device, port, state) in ports {
+            write_counter(
+                root.path(),
+                device,
+                port,
+                "counters",
+                "symbol_error_count",
+                0,
+            );
+            let port_dir = root
+                .path()
+                .join(device)
+                .join("ports")
+                .join(port.to_string());
+            fs::write(port_dir.join("state"), state).unwrap();
+        }
+        // A port whose state file is missing: counted as not active.
+        write_counter(
+            root.path(),
+            "mlx5_1",
+            1,
+            "counters",
+            "symbol_error_count",
+            0,
+        );
+
+        let reader = HwCounterReader::discover_in(root.path());
+        let mut states = reader.read_port_states();
+        states.sort_by(|a, b| (&a.device, a.port).cmp(&(&b.device, b.port)));
+
+        let seen: Vec<(&str, u32, bool, &str)> = states
+            .iter()
+            .map(|s| (s.device.as_str(), s.port, s.active, s.state.as_str()))
+            .collect();
+        assert_eq!(
+            seen,
+            vec![
+                ("mlx5_0", 1, true, "4: ACTIVE"),
+                ("mlx5_0", 2, false, "1: DOWN"),
+                ("mlx5_1", 1, false, "unreadable"),
+            ]
+        );
+
+        // The state is read fresh on every call.
+        let port_dir = root.path().join("mlx5_0").join("ports").join("1");
+        fs::write(port_dir.join("state"), "1: DOWN\n").unwrap();
+        let down = reader
+            .read_port_states()
+            .into_iter()
+            .find(|s| s.device == "mlx5_0" && s.port == 1)
+            .unwrap();
+        assert!(!down.active);
     }
 }

@@ -106,6 +106,13 @@ impl Pipeline {
         self.aggregator.current_metrics()
     }
 
+    /// Hand the pipeline this window's port link states, as read from sysfs.
+    /// Call once per window before `evaluate()`. Without it the link rule
+    /// only sees counters and cannot tell that a port is still down.
+    pub fn set_ib_port_states(&mut self, states: Vec<argus_common::IbPortState>) {
+        self.aggregator.set_ib_port_states(states);
+    }
+
     /// Roll the per-port idle counters for this window and stamp the
     /// fully-labeled `ib_port_idle` list onto the current metrics so
     /// telemetry consumers see "(device, port) idle for N seconds."
