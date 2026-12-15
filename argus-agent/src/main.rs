@@ -367,7 +367,12 @@ fn run_live_mode(
     // Take an initial BPF snapshot to establish baselines (deltas will be zero).
     let _ = ebpf_source.read_bpf_snapshot();
 
+    // Keepalive for `WatchdogSec=` in the systemd unit. No-op outside systemd.
+    let mut watchdog = argus_agent::watchdog::Watchdog::from_env();
+
     loop {
+        watchdog.ping();
+
         if *shutdown_rx.borrow() {
             tracing::info!("received shutdown signal, exiting gracefully");
             break;
@@ -595,7 +600,12 @@ async fn run_event_mode(
     let mut window_start = std::time::Instant::now();
     let mut last_display = std::time::Instant::now();
 
+    // Keepalive for `WatchdogSec=` in the systemd unit. No-op outside systemd.
+    let mut watchdog = argus_agent::watchdog::Watchdog::from_env();
+
     loop {
+        watchdog.ping();
+
         if *shutdown_rx.borrow() {
             tracing::info!("received shutdown signal, exiting gracefully");
             break;

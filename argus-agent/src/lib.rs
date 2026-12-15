@@ -47,3 +47,4 @@ pub mod security;
 pub mod sources;
 pub mod telemetry;
 pub mod tui;
+pub mod watchdog;

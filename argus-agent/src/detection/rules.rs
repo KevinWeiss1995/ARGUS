@@ -1,4 +1,5 @@
 use argus_common::{AggregatedMetrics, Alert, AlertKind, Capability, HealthState};
+use std::collections::VecDeque;
 
 /// A detection rule evaluates aggregated metrics and optionally produces an alert.
 ///
@@ -164,6 +165,12 @@ impl DetectionRule for RdmaLatencySpikeRule {
 //
 // Uses rate-based detection (errors/throughput) with EWMA baselines and
 // configurable error budgets to eliminate false positives from noise.
+//
+// The per-window layers only see one window at a time, so a link that takes
+// a few errors in every window stays under the budget and the EWMA adapts to
+// it. A last layer therefore looks at persistence: hard errors in at least
+// `sustained_min_windows` of the last `sustained_span_windows` windows raise
+// DEGRADED, whatever the count. That layer never raises CRITICAL.
 // ---------------------------------------------------------------------------
 
 /// Internal state tracking cable health progression.
@@ -192,6 +199,13 @@ pub struct RdmaLinkDegradationRule {
     cooldown_remaining: u32,
     /// How many clean windows to wait before each step-down.
     cooldown_windows: u32,
+    /// One entry per recent window, newest last: did it have hard errors?
+    /// Holds at most `sustained_span_windows` entries.
+    recent_hard_error_windows: VecDeque<bool>,
+    /// Length of the persistence look-back, in windows.
+    sustained_span_windows: usize,
+    /// Windows with hard errors, out of the span, that count as sustained.
+    sustained_min_windows: usize,
 }
 
 impl RdmaLinkDegradationRule {
@@ -208,7 +222,31 @@ impl RdmaLinkDegradationRule {
             absolute_error_rate_ceiling: 0.05,
             cooldown_remaining: 0,
             cooldown_windows: 3,
+            recent_hard_error_windows: VecDeque::new(),
+            sustained_span_windows: 20,
+            sustained_min_windows: 10,
         }
+    }
+
+    /// Record whether this window had hard errors and return how many of the
+    /// windows in the look-back span did.
+    ///
+    /// `link_downed` is left out: it has its own immediate CRITICAL path.
+    fn record_hard_error_window(&mut self, d: &argus_common::IbCounterDeltas) -> usize {
+        let had_hard_errors = d.symbol_error_delta > 0
+            || d.local_link_integrity_errors_delta > 0
+            || d.excessive_buffer_overrun_errors_delta > 0
+            || d.port_rcv_remote_physical_errors_delta > 0;
+
+        if self.recent_hard_error_windows.len() >= self.sustained_span_windows {
+            self.recent_hard_error_windows.pop_front();
+        }
+        self.recent_hard_error_windows.push_back(had_hard_errors);
+
+        self.recent_hard_error_windows
+            .iter()
+            .filter(|had| **had)
+            .count()
     }
 }
 
@@ -289,6 +327,9 @@ impl DetectionRule for RdmaLinkDegradationRule {
 
         let warmed = self.symbol_error_rate.is_warmed_up();
         let error_summary = format_error_parts(d);
+
+        // Recorded before any early return so every window is counted once.
+        let hard_error_windows = self.record_hard_error_window(d);
 
         // --- Immediate: link_downed → LinkDown (always critical, no budget) ---
         if d.link_downed_delta > 0 {
@@ -442,6 +483,31 @@ impl DetectionRule for RdmaLinkDegradationRule {
         }
         if self.elevated_windows == 0 {
             self.link_state = LinkHealthState::Nominal;
+        }
+
+        // --- Persistence (layer 4): low-level hard errors that keep coming ---
+        // Reached only when no per-window layer fired. Does not touch
+        // `elevated_windows`, so it cannot push the layers above to CRITICAL.
+        if hard_error_windows >= self.sustained_min_windows {
+            let this_window = if error_summary.is_empty() {
+                "none this window"
+            } else {
+                error_summary.as_str()
+            };
+            return Some(Alert {
+                timestamp_ns: ts,
+                kind: AlertKind::RdmaLinkDegradation {
+                    symbol_error_delta: d.symbol_error_delta,
+                    link_downed_delta: 0,
+                    rcv_error_delta: d.port_rcv_errors_delta,
+                    xmit_discard_delta: d.port_xmit_discards_delta,
+                },
+                severity: HealthState::Degraded,
+                message: format!(
+                    "Sustained link errors: hard errors in {hard_error_windows} of the last {} windows ({this_window})",
+                    self.recent_hard_error_windows.len()
+                ),
+            });
         }
         None
     }
@@ -1772,6 +1838,179 @@ mod tests {
         };
         let alert = rule.evaluate(&metrics).unwrap();
         assert_eq!(alert.severity, HealthState::Degraded);
+    }
+
+    // --- Link degradation: persistence layer ---
+
+    /// One window on a busy link (1 GB received) with `symbol_errors`.
+    fn link_window(symbol_errors: u64) -> AggregatedMetrics {
+        AggregatedMetrics {
+            ib_counter_deltas: IbCounterDeltas {
+                symbol_error_delta: symbol_errors,
+                port_rcv_data_delta: 250_000_000,
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }
+
+    fn is_sustained_alert(alert: Option<&Alert>) -> bool {
+        alert.is_some_and(|a| a.message.starts_with("Sustained link errors"))
+    }
+
+    /// Rule that has already seen 20 clean windows on a busy link.
+    fn warmed_link_rule() -> RdmaLinkDegradationRule {
+        let mut rule = RdmaLinkDegradationRule::default();
+        for _ in 0..20 {
+            assert!(rule.evaluate_mut(&link_window(0)).is_none());
+        }
+        rule
+    }
+
+    #[test]
+    fn link_degradation_counts_error_windows_in_span() {
+        let mut rule = RdmaLinkDegradationRule::default();
+        let errors = IbCounterDeltas {
+            symbol_error_delta: 1,
+            ..Default::default()
+        };
+        let clean = IbCounterDeltas::default();
+
+        // The count grows one per error window and stops at the span.
+        for n in 1..=25usize {
+            assert_eq!(rule.record_hard_error_window(&errors), n.min(20));
+        }
+        // Clean windows push the error windows out one at a time.
+        for n in 1..=25usize {
+            assert_eq!(
+                rule.record_hard_error_window(&clean),
+                20usize.saturating_sub(n)
+            );
+        }
+    }
+
+    #[test]
+    fn link_degradation_error_window_means_any_hard_counter_but_not_link_down() {
+        let hard = [
+            IbCounterDeltas {
+                symbol_error_delta: 1,
+                ..Default::default()
+            },
+            IbCounterDeltas {
+                local_link_integrity_errors_delta: 1,
+                ..Default::default()
+            },
+            IbCounterDeltas {
+                excessive_buffer_overrun_errors_delta: 1,
+                ..Default::default()
+            },
+            IbCounterDeltas {
+                port_rcv_remote_physical_errors_delta: 1,
+                ..Default::default()
+            },
+        ];
+        for d in &hard {
+            let mut rule = RdmaLinkDegradationRule::default();
+            assert_eq!(rule.record_hard_error_window(d), 1, "{d:?}");
+        }
+
+        // Not hard errors for this purpose: congestion counters, rxe soft
+        // errors, and link_downed (which has its own CRITICAL path).
+        let not_counted = [
+            IbCounterDeltas {
+                port_rcv_errors_delta: 9,
+                port_xmit_discards_delta: 9,
+                port_xmit_wait_delta: 9,
+                ..Default::default()
+            },
+            IbCounterDeltas {
+                rxe_seq_error_delta: 9,
+                rxe_retry_exceeded_delta: 9,
+                ..Default::default()
+            },
+            IbCounterDeltas {
+                link_downed_delta: 1,
+                ..Default::default()
+            },
+        ];
+        for d in &not_counted {
+            let mut rule = RdmaLinkDegradationRule::default();
+            assert_eq!(rule.record_hard_error_window(d), 0, "{d:?}");
+        }
+    }
+
+    #[test]
+    fn link_degradation_sustained_errors_within_budget_stay_degraded() {
+        // 5 symbol errors per window is inside the per-window budget of 5.
+        let mut rule = warmed_link_rule();
+        for w in 0..300 {
+            let alert = rule.evaluate_mut(&link_window(5));
+            if w >= 9 {
+                // From the 10th error window on there is always an alert.
+                assert!(alert.is_some(), "window {w}: sustained errors went silent");
+            }
+            if w >= 20 {
+                // Once the per-window layers have settled, it is the
+                // persistence layer, and it is DEGRADED, never CRITICAL.
+                assert!(is_sustained_alert(alert.as_ref()), "window {w}: {alert:?}");
+                assert_eq!(alert.unwrap().severity, HealthState::Degraded, "window {w}");
+            }
+        }
+    }
+
+    #[test]
+    fn link_degradation_errors_every_other_window_are_sustained() {
+        let mut rule = warmed_link_rule();
+        for w in 0..200u64 {
+            let alert = rule.evaluate_mut(&link_window(u64::from(w % 2 == 0)));
+            if w >= 40 {
+                // 10 of every 20 windows have errors. The alert holds in the
+                // clean windows in between as well.
+                assert!(is_sustained_alert(alert.as_ref()), "window {w}: {alert:?}");
+                assert_eq!(alert.unwrap().severity, HealthState::Degraded, "window {w}");
+            }
+        }
+    }
+
+    #[test]
+    fn link_degradation_errors_every_third_window_are_not_sustained() {
+        // At most 7 of any 20 windows have errors: below the 10 needed.
+        let mut rule = warmed_link_rule();
+        for w in 0..200u64 {
+            let alert = rule.evaluate_mut(&link_window(u64::from(w % 3 == 0)));
+            assert!(!is_sustained_alert(alert.as_ref()), "window {w}: {alert:?}");
+        }
+    }
+
+    #[test]
+    fn link_degradation_short_burst_is_not_sustained() {
+        // 9 error windows in a row, then clean: one short of sustained.
+        let mut rule = warmed_link_rule();
+        for w in 0..60u64 {
+            let alert = rule.evaluate_mut(&link_window(u64::from(w < 9)));
+            assert!(!is_sustained_alert(alert.as_ref()), "window {w}: {alert:?}");
+        }
+    }
+
+    #[test]
+    fn link_degradation_sustained_alert_ends_after_errors_stop() {
+        let mut rule = warmed_link_rule();
+        for _ in 0..30 {
+            rule.evaluate_mut(&link_window(5));
+        }
+        // 20 of 20 windows had errors. Each clean window pushes one out; the
+        // alert holds while at least 10 remain, then stops.
+        for clean in 1..=40 {
+            let alert = rule.evaluate_mut(&link_window(0));
+            if clean <= 10 {
+                assert!(
+                    is_sustained_alert(alert.as_ref()),
+                    "clean window {clean}: {alert:?}"
+                );
+            } else {
+                assert!(alert.is_none(), "clean window {clean}: {alert:?}");
+            }
+        }
     }
 
     // ─── ThroughputDropRule: corroboration tests ─────────────────────────

@@ -826,4 +826,32 @@ mod tests {
         });
         assert_eq!(event.event_type_name(), "cq_completion");
     }
+
+    #[test]
+    fn hardware_counter_event_without_device_still_parses() {
+        // Shape of every counter event in the scenario files written before
+        // the `device` field existed.
+        let json =
+            r#"{"HardwareCounter":{"timestamp_ns":1,"port_num":1,"counter":{"SymbolErrors":5}}}"#;
+        let event: ArgusEvent = serde_json::from_str(json).unwrap();
+        let ArgusEvent::HardwareCounter(e) = &event else {
+            panic!("wrong variant: {event:?}");
+        };
+        assert_eq!(e.device, "");
+        assert_eq!(e.port_num, 1);
+    }
+
+    #[test]
+    fn hardware_counter_event_device_roundtrip() {
+        let event = ArgusEvent::HardwareCounter(HardwareCounterEvent {
+            timestamp_ns: 1,
+            device: "mlx5_1".into(),
+            port_num: 1,
+            counter: HardwareCounter::SymbolErrors(5),
+        });
+        let json = serde_json::to_string(&event).unwrap();
+        assert!(json.contains(r#""device":"mlx5_1""#), "{json}");
+        let back: ArgusEvent = serde_json::from_str(&json).unwrap();
+        assert_eq!(event, back);
+    }
 }

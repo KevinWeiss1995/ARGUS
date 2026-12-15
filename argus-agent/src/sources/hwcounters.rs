@@ -153,9 +153,15 @@ fn read_counter(dir: &Path, filename: &str) -> Option<u64> {
 
 impl HwCounterReader {
     /// Scan /sys/class/infiniband for available ports.
+    #[must_use]
     pub fn discover() -> Self {
+        Self::discover_in(Path::new("/sys/class/infiniband"))
+    }
+
+    /// Scan an `infiniband` class directory. Separate from `discover` so
+    /// tests can point it at a fake sysfs tree.
+    fn discover_in(ib_path: &Path) -> Self {
         let mut ports = Vec::new();
-        let ib_path = Path::new("/sys/class/infiniband");
 
         if let Ok(devices) = std::fs::read_dir(ib_path) {
             for device_entry in devices.flatten() {
@@ -361,5 +367,70 @@ mod tests {
         fs::write(dir.path().join("test_counter"), "12345\n").unwrap();
         assert_eq!(read_counter(dir.path(), "test_counter"), Some(12345));
         assert_eq!(read_counter(dir.path(), "nonexistent"), None);
+    }
+
+    /// Create `<root>/<device>/ports/<port>/<subdir>/<file>` holding `value`.
+    fn write_counter(root: &Path, device: &str, port: u32, subdir: &str, file: &str, value: u64) {
+        let dir = root
+            .join(device)
+            .join("ports")
+            .join(port.to_string())
+            .join(subdir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join(file), format!("{value}\n")).unwrap();
+    }
+
+    #[test]
+    fn events_carry_the_device_they_were_read_from() {
+        // Two HCAs that both have a port 1, plus a second port on the first.
+        let root = tempfile::tempdir().unwrap();
+        write_counter(
+            root.path(),
+            "mlx5_0",
+            1,
+            "counters",
+            "symbol_error_count",
+            1000,
+        );
+        write_counter(
+            root.path(),
+            "mlx5_0",
+            2,
+            "counters",
+            "symbol_error_count",
+            20,
+        );
+        write_counter(
+            root.path(),
+            "mlx5_1",
+            1,
+            "counters",
+            "symbol_error_count",
+            0,
+        );
+        write_counter(root.path(), "mlx5_1", 1, "hw_counters", "rcvd_pkts", 55);
+
+        let reader = HwCounterReader::discover_in(root.path());
+        assert_eq!(reader.port_count(), 3);
+
+        let mut seen: Vec<(String, u32, HardwareCounter)> = reader
+            .read_all()
+            .into_iter()
+            .map(|event| match event {
+                ArgusEvent::HardwareCounter(e) => (e.device, e.port_num, e.counter),
+                other => panic!("unexpected event {other:?}"),
+            })
+            .collect();
+        seen.sort_by(|a, b| (&a.0, a.1).cmp(&(&b.0, b.1)));
+
+        assert_eq!(
+            seen,
+            vec![
+                ("mlx5_0".to_string(), 1, HardwareCounter::SymbolErrors(1000)),
+                ("mlx5_0".to_string(), 2, HardwareCounter::SymbolErrors(20)),
+                ("mlx5_1".to_string(), 1, HardwareCounter::SymbolErrors(0)),
+                ("mlx5_1".to_string(), 1, HardwareCounter::HwRcvPkts(55)),
+            ]
+        );
     }
 }

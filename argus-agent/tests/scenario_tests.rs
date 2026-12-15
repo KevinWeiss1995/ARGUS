@@ -1,7 +1,7 @@
 use argus_agent::capabilities::FabricEnv;
 use argus_agent::config::DetectionConfig;
 use argus_agent::pipeline::Pipeline;
-use argus_common::TestScenario;
+use argus_common::{ArgusEvent, HealthState, TestScenario};
 use std::path::PathBuf;
 
 fn run_scenario(scenario_path: &str) {
@@ -31,10 +31,30 @@ fn run_scenario(scenario_path: &str) {
                 // EWMA + peak-hold and satisfy dwell timers. Each iteration
                 // re-ingests the same event set into a fresh window, then
                 // evaluates. This simulates sustained signal.
-                for _ in 0..12 {
-                    let _ = pipeline.evaluate();
+                //
+                // Counter readings are absolute, so re-ingesting them from
+                // the start repeats the whole increase in every window. For a
+                // fault checkpoint that is the point: the fault persists. For
+                // a Healthy checkpoint it would turn a few errors seen once
+                // into errors in every window, which is a fault of its own
+                // (sustained link errors). There the counters stand still
+                // after the first window, and that first window, which holds
+                // the scenario's real increase, must raise no alert.
+                let expect_healthy = expected.expected_state == HealthState::Healthy;
+                for round in 0..12 {
+                    let alerts = pipeline.evaluate();
+                    if expect_healthy && round == 0 {
+                        assert!(
+                            alerts.is_empty(),
+                            "Scenario '{}': after event {i}, expected no alerts but got {alerts:?}",
+                            scenario.name
+                        );
+                    }
                     pipeline.reset_window();
                     for ev in &scenario.events[..=i] {
+                        if expect_healthy && matches!(ev, ArgusEvent::HardwareCounter(_)) {
+                            continue;
+                        }
                         pipeline.ingest(ev);
                     }
                 }
