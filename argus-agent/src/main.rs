@@ -468,18 +468,7 @@ fn run_live_mode(
                         class == argus_agent::detection::burst::BurstClass::MixedBurstSustained,
                     ),
                 ]);
-                for (device, port, dev_type) in hw_reader.discovered_ports() {
-                    let port_str = port.to_string();
-                    // Heartbeat first — guarantees operators can see polling
-                    // is alive even when every error counter is legitimately 0.
-                    exp.record_hw_counter_poll(&device, &port_str);
-                    exp.update_ib_counters(
-                        &device,
-                        &port_str,
-                        &pipeline.current_metrics().ib_counter_deltas,
-                        dev_type,
-                    );
-                }
+                exp.update_ib_port_counters(&hw_reader.discovered_ports(), &pipeline);
                 // Publish absolute counter values for long-window slope
                 // analysis (the El-Sayed & Schroeder DSN-2013 / Mellanox
                 // UFM Health-Score pattern for slow IB degradation).

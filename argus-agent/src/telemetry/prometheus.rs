@@ -1047,6 +1047,33 @@ impl PrometheusExporter {
         }
     }
 
+    /// Publish this window's counter series for every discovered port, each
+    /// from its own deltas, and tick the poll heartbeat.
+    ///
+    /// A port none of whose counters was read this window is published as
+    /// all zeros.
+    pub fn update_ib_port_counters(
+        &self,
+        ports: &[(String, u32, crate::sources::hwcounters::DeviceType)],
+        pipeline: &crate::pipeline::Pipeline,
+    ) {
+        let no_readings = argus_common::IbCounterDeltas::default();
+        for (device, port, device_type) in ports {
+            let port_str = port.to_string();
+            // Heartbeat first — guarantees operators can see polling
+            // is alive even when every error counter is legitimately 0.
+            self.record_hw_counter_poll(device, &port_str);
+            self.update_ib_counters(
+                device,
+                &port_str,
+                pipeline
+                    .port_counter_deltas(device, *port)
+                    .unwrap_or(&no_readings),
+                *device_type,
+            );
+        }
+    }
+
     pub fn update_ib_counters(
         &self,
         device: &str,
@@ -1872,6 +1899,74 @@ mod tests {
 
         let output = exporter.encode().expect("encoding should not fail");
         assert!(output.contains("argus_state_transitions_total"));
+    }
+
+    /// Value of the sample `name{device=..,port=..}` in encoded output.
+    fn port_sample(output: &str, name: &str, device: &str, port: u32) -> Option<String> {
+        let prefix = format!("{name}{{device=\"{device}\",port=\"{port}\"}} ");
+        output
+            .lines()
+            .find_map(|line| line.strip_prefix(prefix.as_str()))
+            .map(str::to_string)
+    }
+
+    /// Two ports with different activity: each `{device,port}` series must
+    /// carry its own port's values, not the node total.
+    #[test]
+    fn ib_port_series_carry_their_own_port() {
+        use crate::sources::hwcounters::DeviceType;
+        use argus_common::{ArgusEvent, HardwareCounter, HardwareCounterEvent};
+
+        let mut pipeline = crate::pipeline::Pipeline::new(4);
+        let mut read = |device: &str, counter: HardwareCounter| {
+            pipeline.ingest(&ArgusEvent::HardwareCounter(HardwareCounterEvent {
+                timestamp_ns: 1,
+                device: device.into(),
+                port_num: 1,
+                counter,
+            }));
+        };
+        // Baselines, then a window with 3 symbol errors and 4000 bytes on
+        // mlx5_0, and one link-down on mlx5_1.
+        for device in ["mlx5_0", "mlx5_1"] {
+            read(device, HardwareCounter::SymbolErrors(10));
+            read(device, HardwareCounter::LinkDowned(0));
+            read(device, HardwareCounter::PortRcvData(0));
+        }
+        read("mlx5_0", HardwareCounter::SymbolErrors(13));
+        read("mlx5_0", HardwareCounter::LinkDowned(0));
+        read("mlx5_0", HardwareCounter::PortRcvData(1_000));
+        read("mlx5_1", HardwareCounter::SymbolErrors(10));
+        read("mlx5_1", HardwareCounter::LinkDowned(1));
+        read("mlx5_1", HardwareCounter::PortRcvData(0));
+
+        let exporter = PrometheusExporter::new();
+        let ports = vec![
+            ("mlx5_0".to_string(), 1, DeviceType::HardwareIB),
+            ("mlx5_1".to_string(), 1, DeviceType::HardwareIB),
+            // Discovered, but none of its counters was read this window.
+            ("mlx5_2".to_string(), 1, DeviceType::HardwareIB),
+        ];
+        exporter.update_ib_port_counters(&ports, &pipeline);
+        let output = exporter.encode().expect("encoding should not fail");
+
+        let sample = |name: &str, device: &str| {
+            port_sample(&output, name, device, 1)
+                .unwrap_or_else(|| panic!("no {name} sample for {device} in:\n{output}"))
+        };
+        assert_eq!(sample("argus_ib_symbol_errors_delta", "mlx5_0"), "3");
+        assert_eq!(sample("argus_ib_symbol_errors_delta", "mlx5_1"), "0");
+        assert_eq!(sample("argus_ib_link_downed_delta", "mlx5_0"), "0");
+        assert_eq!(sample("argus_ib_link_downed_delta", "mlx5_1"), "1");
+        assert_eq!(sample("argus_ib_throughput_rcv_bytes", "mlx5_0"), "4000");
+        assert_eq!(sample("argus_ib_throughput_rcv_bytes", "mlx5_1"), "0");
+        assert_eq!(sample("argus_ib_symbol_errors_delta", "mlx5_2"), "0");
+        assert_eq!(sample("argus_ib_link_downed_delta", "mlx5_2"), "0");
+
+        // The heartbeat still ticks for every discovered port.
+        for (device, _, _) in &ports {
+            assert_eq!(sample("argus_hw_counter_polls_total", device), "1");
+        }
     }
 
     #[test]

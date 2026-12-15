@@ -1,6 +1,8 @@
 use std::collections::{HashMap, HashSet};
 
-use argus_common::{AggregatedMetrics, ArgusEvent, HardwareCounter, IbPortIdle, IbPortState};
+use argus_common::{
+    AggregatedMetrics, ArgusEvent, HardwareCounter, IbCounterDeltas, IbPortIdle, IbPortState,
+};
 
 use crate::capabilities::sketches::DdSketch;
 
@@ -25,6 +27,10 @@ pub struct Aggregator {
     /// Ports that observed any non-zero throughput counter delta this window.
     /// Cleared by `mark_window_complete`.
     port_had_traffic_this_window: HashSet<(String, u32)>,
+    /// This window's deltas per port: device -> port number -> deltas.
+    /// `metrics.ib_counter_deltas` is the sum over all ports and is what the
+    /// detection rules read; this is what the per-port series export.
+    port_deltas: HashMap<String, HashMap<u32, IbCounterDeltas>>,
 }
 
 const fn counter_discriminant(c: &HardwareCounter) -> u8 {
@@ -95,6 +101,52 @@ const fn counter_value(c: &HardwareCounter) -> u64 {
     }
 }
 
+/// Add one counter's per-window delta to the matching field of `d`.
+const fn add_counter_delta(d: &mut IbCounterDeltas, counter: &HardwareCounter, delta: u64) {
+    match counter {
+        HardwareCounter::SymbolErrors(_) => d.symbol_error_delta += delta,
+        HardwareCounter::LinkDowned(_) => d.link_downed_delta += delta,
+        HardwareCounter::PortRcvErrors(_) => d.port_rcv_errors_delta += delta,
+        HardwareCounter::PortXmitDiscards(_) => d.port_xmit_discards_delta += delta,
+        HardwareCounter::PortRcvData(_) => d.port_rcv_data_delta += delta,
+        HardwareCounter::PortXmitData(_) => d.port_xmit_data_delta += delta,
+        HardwareCounter::PortRcvRemotePhysicalErrors(_) => {
+            d.port_rcv_remote_physical_errors_delta += delta;
+        }
+        HardwareCounter::LocalLinkIntegrityErrors(_) => {
+            d.local_link_integrity_errors_delta += delta;
+        }
+        HardwareCounter::ExcessiveBufferOverrunErrors(_) => {
+            d.excessive_buffer_overrun_errors_delta += delta;
+        }
+        HardwareCounter::LinkErrorRecovery(_) => {
+            d.link_error_recovery_delta += delta;
+        }
+        HardwareCounter::HwRcvPkts(_) => d.hw_rcv_pkts_delta += delta,
+        HardwareCounter::HwXmitPkts(_) => d.hw_xmit_pkts_delta += delta,
+        HardwareCounter::RxeDuplicateRequest(_) => d.rxe_duplicate_request_delta += delta,
+        HardwareCounter::RxeSeqError(_) => d.rxe_seq_error_delta += delta,
+        HardwareCounter::RxeRetryExceeded(_) => d.rxe_retry_exceeded_delta += delta,
+        HardwareCounter::RxeSendError(_) => d.rxe_send_error_delta += delta,
+        HardwareCounter::PortXmitWait(_) => d.port_xmit_wait_delta += delta,
+        HardwareCounter::Mlx5LocalAckTimeoutErr(_) => {
+            d.mlx5_local_ack_timeout_err_delta += delta;
+        }
+        HardwareCounter::Mlx5PacketSeqErr(_) => d.mlx5_packet_seq_err_delta += delta,
+        HardwareCounter::Mlx5ImpliedNakSeqErr(_) => {
+            d.mlx5_implied_nak_seq_err_delta += delta;
+        }
+        HardwareCounter::Mlx5OutOfBuffer(_) => d.mlx5_out_of_buffer_delta += delta,
+        HardwareCounter::Mlx5OutOfSequence(_) => d.mlx5_out_of_sequence_delta += delta,
+        HardwareCounter::Mlx5ReqCqeError(_) => d.mlx5_req_cqe_error_delta += delta,
+        HardwareCounter::Mlx5RespCqeError(_) => d.mlx5_resp_cqe_error_delta += delta,
+        HardwareCounter::Mlx5RoceAdpRetrans(_) => d.mlx5_roce_adp_retrans_delta += delta,
+        HardwareCounter::Mlx5RoceSlowRestart(_) => d.mlx5_roce_slow_restart_delta += delta,
+        HardwareCounter::Mlx5NpCnpSent(_) => d.mlx5_np_cnp_sent_delta += delta,
+        HardwareCounter::Mlx5RpCnpHandled(_) => d.mlx5_rp_cnp_handled_delta += delta,
+    }
+}
+
 impl Aggregator {
     #[must_use]
     pub fn new(num_cpus: u32) -> Self {
@@ -107,6 +159,7 @@ impl Aggregator {
             cq_latency_sketch: DdSketch::new(0.02, 1024),
             port_idle_seconds: HashMap::new(),
             port_had_traffic_this_window: HashSet::new(),
+            port_deltas: HashMap::new(),
         }
     }
 
@@ -229,48 +282,17 @@ impl Aggregator {
                 .insert((device.to_string(), port));
         }
 
-        let d = &mut self.metrics.ib_counter_deltas;
-        match counter {
-            HardwareCounter::SymbolErrors(_) => d.symbol_error_delta += delta,
-            HardwareCounter::LinkDowned(_) => d.link_downed_delta += delta,
-            HardwareCounter::PortRcvErrors(_) => d.port_rcv_errors_delta += delta,
-            HardwareCounter::PortXmitDiscards(_) => d.port_xmit_discards_delta += delta,
-            HardwareCounter::PortRcvData(_) => d.port_rcv_data_delta += delta,
-            HardwareCounter::PortXmitData(_) => d.port_xmit_data_delta += delta,
-            HardwareCounter::PortRcvRemotePhysicalErrors(_) => {
-                d.port_rcv_remote_physical_errors_delta += delta;
-            }
-            HardwareCounter::LocalLinkIntegrityErrors(_) => {
-                d.local_link_integrity_errors_delta += delta;
-            }
-            HardwareCounter::ExcessiveBufferOverrunErrors(_) => {
-                d.excessive_buffer_overrun_errors_delta += delta;
-            }
-            HardwareCounter::LinkErrorRecovery(_) => {
-                d.link_error_recovery_delta += delta;
-            }
-            HardwareCounter::HwRcvPkts(_) => d.hw_rcv_pkts_delta += delta,
-            HardwareCounter::HwXmitPkts(_) => d.hw_xmit_pkts_delta += delta,
-            HardwareCounter::RxeDuplicateRequest(_) => d.rxe_duplicate_request_delta += delta,
-            HardwareCounter::RxeSeqError(_) => d.rxe_seq_error_delta += delta,
-            HardwareCounter::RxeRetryExceeded(_) => d.rxe_retry_exceeded_delta += delta,
-            HardwareCounter::RxeSendError(_) => d.rxe_send_error_delta += delta,
-            HardwareCounter::PortXmitWait(_) => d.port_xmit_wait_delta += delta,
-            HardwareCounter::Mlx5LocalAckTimeoutErr(_) => {
-                d.mlx5_local_ack_timeout_err_delta += delta;
-            }
-            HardwareCounter::Mlx5PacketSeqErr(_) => d.mlx5_packet_seq_err_delta += delta,
-            HardwareCounter::Mlx5ImpliedNakSeqErr(_) => {
-                d.mlx5_implied_nak_seq_err_delta += delta;
-            }
-            HardwareCounter::Mlx5OutOfBuffer(_) => d.mlx5_out_of_buffer_delta += delta,
-            HardwareCounter::Mlx5OutOfSequence(_) => d.mlx5_out_of_sequence_delta += delta,
-            HardwareCounter::Mlx5ReqCqeError(_) => d.mlx5_req_cqe_error_delta += delta,
-            HardwareCounter::Mlx5RespCqeError(_) => d.mlx5_resp_cqe_error_delta += delta,
-            HardwareCounter::Mlx5RoceAdpRetrans(_) => d.mlx5_roce_adp_retrans_delta += delta,
-            HardwareCounter::Mlx5RoceSlowRestart(_) => d.mlx5_roce_slow_restart_delta += delta,
-            HardwareCounter::Mlx5NpCnpSent(_) => d.mlx5_np_cnp_sent_delta += delta,
-            HardwareCounter::Mlx5RpCnpHandled(_) => d.mlx5_rp_cnp_handled_delta += delta,
+        add_counter_delta(&mut self.metrics.ib_counter_deltas, counter, delta);
+
+        // The same delta again, booked to the port it came from. Looked up by
+        // `&str` so the device name is copied once per window, not per reading.
+        if let Some(ports) = self.port_deltas.get_mut(device) {
+            add_counter_delta(ports.entry(port).or_default(), counter, delta);
+        } else {
+            let mut deltas = IbCounterDeltas::default();
+            add_counter_delta(&mut deltas, counter, delta);
+            self.port_deltas
+                .insert(device.to_owned(), HashMap::from([(port, deltas)]));
         }
     }
 
@@ -374,8 +396,17 @@ impl Aggregator {
     }
 
     /// Reset per-window metrics but keep absolute counter state for delta computation.
+    /// This window's counter deltas for one port. `None` when no counter of
+    /// that port was read this window. The per-port deltas add up to
+    /// `current_metrics().ib_counter_deltas`.
+    #[must_use]
+    pub fn port_counter_deltas(&self, device: &str, port: u32) -> Option<&IbCounterDeltas> {
+        self.port_deltas.get(device)?.get(&port)
+    }
+
     pub fn reset(&mut self) {
         self.metrics = AggregatedMetrics::default();
+        self.port_deltas.clear();
         self.metrics.interrupt_distribution.per_cpu_counts = vec![0; self.num_cpus as usize];
         self.cq_latency_sketch.reset();
     }
@@ -703,6 +734,70 @@ mod tests {
             counter: HardwareCounter::LinkDowned(2),
         }));
         assert_eq!(agg.current_metrics().ib_counter_deltas.link_downed_delta, 3);
+    }
+
+    fn counter(device: &str, port_num: u32, counter: HardwareCounter) -> ArgusEvent {
+        ArgusEvent::HardwareCounter(HardwareCounterEvent {
+            timestamp_ns: 1_000,
+            device: device.into(),
+            port_num,
+            counter,
+        })
+    }
+
+    /// Each port's deltas are kept apart, and they add up to the node total.
+    #[test]
+    fn hw_counter_deltas_are_kept_per_port() {
+        let mut agg = Aggregator::new(4);
+        let ports = [("mlx5_0", 1), ("mlx5_0", 2), ("mlx5_1", 1)];
+
+        // Baselines.
+        for (device, port) in ports {
+            agg.ingest(&counter(device, port, HardwareCounter::SymbolErrors(100)));
+            agg.ingest(&counter(device, port, HardwareCounter::PortRcvData(1_000)));
+        }
+        agg.reset();
+        assert!(
+            agg.port_counter_deltas("mlx5_0", 1).is_none(),
+            "nothing read yet this window"
+        );
+
+        // Window 2: 3 errors on mlx5_0 port 1, 40 on mlx5_1 port 1, none on
+        // mlx5_0 port 2; traffic only on mlx5_0 port 2.
+        agg.ingest(&counter("mlx5_0", 1, HardwareCounter::SymbolErrors(103)));
+        agg.ingest(&counter("mlx5_0", 1, HardwareCounter::PortRcvData(1_000)));
+        agg.ingest(&counter("mlx5_0", 2, HardwareCounter::SymbolErrors(100)));
+        agg.ingest(&counter("mlx5_0", 2, HardwareCounter::PortRcvData(1_500)));
+        agg.ingest(&counter("mlx5_1", 1, HardwareCounter::SymbolErrors(140)));
+        agg.ingest(&counter("mlx5_1", 1, HardwareCounter::PortRcvData(1_000)));
+
+        let per_port: Vec<(u64, u64)> = ports
+            .iter()
+            .map(|(device, port)| {
+                let d = agg.port_counter_deltas(device, *port).unwrap();
+                (d.symbol_error_delta, d.port_rcv_data_delta)
+            })
+            .collect();
+        assert_eq!(per_port, vec![(3, 0), (0, 500), (40, 0)]);
+
+        // The node-wide deltas the detection rules read are unchanged: the sum.
+        let node = &agg.current_metrics().ib_counter_deltas;
+        assert_eq!(node.symbol_error_delta, 43);
+        assert_eq!(node.port_rcv_data_delta, 500);
+
+        assert!(agg.port_counter_deltas("mlx5_1", 2).is_none());
+        assert!(agg.port_counter_deltas("mlx5_2", 1).is_none());
+
+        // A new window starts from zero for every port.
+        agg.reset();
+        agg.ingest(&counter("mlx5_0", 1, HardwareCounter::SymbolErrors(103)));
+        assert_eq!(
+            agg.port_counter_deltas("mlx5_0", 1)
+                .unwrap()
+                .symbol_error_delta,
+            0
+        );
+        assert!(agg.port_counter_deltas("mlx5_1", 1).is_none());
     }
 
     /// Dual-rail regression: two HCAs both expose "port 1". Counter state

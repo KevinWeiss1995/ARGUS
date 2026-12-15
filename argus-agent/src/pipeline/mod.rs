@@ -106,6 +106,17 @@ impl Pipeline {
         self.aggregator.current_metrics()
     }
 
+    /// This window's counter deltas for one port, for the per-port metric
+    /// series. `None` when no counter of that port was read this window.
+    #[must_use]
+    pub fn port_counter_deltas(
+        &self,
+        device: &str,
+        port: u32,
+    ) -> Option<&argus_common::IbCounterDeltas> {
+        self.aggregator.port_counter_deltas(device, port)
+    }
+
     /// Hand the pipeline this window's port link states, as read from sysfs.
     /// Call once per window before `evaluate()`. Without it the link rule
     /// only sees counters and cannot tell that a port is still down.
