@@ -2,7 +2,7 @@
 
 All notable changes are recorded here. Versions follow semver.
 
-## [Unreleased] — production stabilization pass
+## [0.1.10] — 2026-12-14 (production stabilization pass)
 
 ### Fixed — systemd watchdog killed the daemon every 120 seconds
 

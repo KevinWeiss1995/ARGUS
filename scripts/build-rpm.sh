@@ -149,9 +149,9 @@ fi
 # Version resolution. Priority:
 #   1. $ARGUS_RPM_VERSION (set explicitly by CI from the git tag, so the
 #      RPM filename and metadata match the published release).
-#   2. Workspace Cargo.toml — used for local development builds. This
-#      stays at 0.1.0 between releases; the env-var override is what
-#      bumps it for actual published artifacts.
+#   2. Workspace Cargo.toml — used for local development builds. It is
+#      set to the release version when a release is prepared; the
+#      env-var override still decides the version of published artifacts.
 # Without (1), every CI run produces argus-0.1.0-1.el8.x86_64.rpm
 # regardless of which tag triggered it — which is exactly the bug
 # that wasted three release cycles before this fix.
