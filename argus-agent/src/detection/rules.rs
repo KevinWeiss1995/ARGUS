@@ -651,6 +651,10 @@ impl DetectionRule for LatencyDriftRule {
 
 // ---------------------------------------------------------------------------
 // Predictive: Throughput Drop (port data counters declining significantly)
+//
+// A drop on its own is not a fault: a job that finishes or goes quiet looks
+// exactly the same in the counters. The rule therefore only fires when the
+// same window also carries an error or link event (see `has_fault_signal`).
 // ---------------------------------------------------------------------------
 
 pub struct ThroughputDropRule {
@@ -668,6 +672,18 @@ impl ThroughputDropRule {
             // keeping drops detectable even when sustained.
             stats: RollingStats::with_floor(0.1, 0.5),
         }
+    }
+
+    /// True if this window carries evidence that something is wrong with the
+    /// fabric, as opposed to the workload simply sending less.
+    ///
+    /// `port_xmit_wait` is deliberately not counted: it is non-zero in normal
+    /// operation on a loaded link, so it would let ordinary load changes
+    /// through.
+    fn has_fault_signal(d: &argus_common::IbCounterDeltas) -> bool {
+        d.total_error_delta() > 0
+            || d.total_soft_error_delta() > 0
+            || d.link_error_recovery_delta > 0
     }
 }
 
@@ -705,7 +721,7 @@ impl DetectionRule for ThroughputDropRule {
         }
 
         let drop_pct = (1.0 - throughput / ewma) * 100.0;
-        if drop_pct >= self.drop_threshold_pct {
+        if drop_pct >= self.drop_threshold_pct && Self::has_fault_signal(d) {
             Some(Alert {
                 timestamp_ns: metrics.window_end_ns,
                 kind: AlertKind::ThroughputDrop {
@@ -1520,5 +1536,120 @@ mod tests {
         };
         let alert = rule.evaluate(&metrics).unwrap();
         assert_eq!(alert.severity, HealthState::Degraded);
+    }
+
+    // --- Throughput Drop ---
+
+    /// One window of metrics with `data_units` of receive traffic (IB 4-byte
+    /// units) and the given error deltas.
+    fn throughput_window(data_units: u64, errors: &IbCounterDeltas) -> AggregatedMetrics {
+        AggregatedMetrics {
+            ib_counter_deltas: IbCounterDeltas {
+                port_rcv_data_delta: data_units,
+                ..errors.clone()
+            },
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn throughput_drop_silent_when_job_ends_without_errors() {
+        let mut rule = ThroughputDropRule::default();
+        for w in 0..100 {
+            let m = throughput_window(250_000_000, &IbCounterDeltas::default());
+            assert!(
+                rule.evaluate_mut(&m).is_none(),
+                "steady traffic, window {w}"
+            );
+        }
+        // Job ends: traffic stops, no error counter moves.
+        for w in 0..500 {
+            let m = throughput_window(0, &IbCounterDeltas::default());
+            assert!(
+                rule.evaluate_mut(&m).is_none(),
+                "idle window {w} after a clean job end must not alert"
+            );
+        }
+    }
+
+    #[test]
+    fn throughput_drop_silent_on_partial_drop_without_errors() {
+        let mut rule = ThroughputDropRule::default();
+        for _ in 0..100 {
+            rule.evaluate_mut(&throughput_window(250_000_000, &IbCounterDeltas::default()));
+        }
+        // Workload changes phase and sends 30% of what it did. No errors.
+        let m = throughput_window(75_000_000, &IbCounterDeltas::default());
+        assert!(rule.evaluate_mut(&m).is_none());
+    }
+
+    #[test]
+    fn throughput_drop_fires_when_traffic_stops_with_link_down() {
+        let mut rule = ThroughputDropRule::default();
+        for _ in 0..100 {
+            rule.evaluate_mut(&throughput_window(250_000_000, &IbCounterDeltas::default()));
+        }
+        let m = throughput_window(
+            0,
+            &IbCounterDeltas {
+                link_downed_delta: 1,
+                ..Default::default()
+            },
+        );
+        let alert = rule
+            .evaluate_mut(&m)
+            .expect("drop with link down must alert");
+        assert_eq!(alert.severity, HealthState::Critical);
+    }
+
+    #[test]
+    fn throughput_drop_fires_on_partial_drop_with_errors() {
+        // One case per kind of fault signal the rule accepts.
+        let signals = [
+            IbCounterDeltas {
+                symbol_error_delta: 3,
+                ..Default::default()
+            },
+            IbCounterDeltas {
+                port_rcv_errors_delta: 3,
+                ..Default::default()
+            },
+            IbCounterDeltas {
+                link_error_recovery_delta: 1,
+                ..Default::default()
+            },
+            IbCounterDeltas {
+                rxe_retry_exceeded_delta: 3,
+                ..Default::default()
+            },
+        ];
+        for errors in signals {
+            let mut rule = ThroughputDropRule::default();
+            for _ in 0..100 {
+                rule.evaluate_mut(&throughput_window(250_000_000, &IbCounterDeltas::default()));
+            }
+            // 60% drop: above the 50% threshold, below the 80% Critical line.
+            let m = throughput_window(100_000_000, &errors);
+            let alert = rule
+                .evaluate_mut(&m)
+                .unwrap_or_else(|| panic!("drop with {errors:?} must alert"));
+            assert_eq!(alert.severity, HealthState::Degraded);
+        }
+    }
+
+    #[test]
+    fn throughput_drop_ignores_xmit_wait_alone() {
+        let mut rule = ThroughputDropRule::default();
+        for _ in 0..100 {
+            rule.evaluate_mut(&throughput_window(250_000_000, &IbCounterDeltas::default()));
+        }
+        let m = throughput_window(
+            75_000_000,
+            &IbCounterDeltas {
+                port_xmit_wait_delta: 10_000,
+                ..Default::default()
+            },
+        );
+        assert!(rule.evaluate_mut(&m).is_none());
     }
 }
