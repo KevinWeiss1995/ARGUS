@@ -2,7 +2,32 @@
 
 All notable changes are recorded here. Versions follow semver.
 
-## [Unreleased]
+## [0.1.12] — 2026-12-14
+
+### Fixed — small error counts no longer read as an anomaly (detection sensitivity)
+
+The z-score layer of `RdmaLinkDegradationRule` has no scale of its own.
+After a clean history, one error followed by two in the next window
+read as z = 6.3 and raised CRITICAL, which held the node in DEGRADED
+for 14 windows. This happened for symbol errors, receive errors, xmit
+discards and rxe soft errors alike. The layer now judges a signal only
+when it has more errors in the window than the error budget (5), and
+its size alone gives CRITICAL only above ten times the budget (50), the
+scale the budget layer already uses. Counts of 1 to 5 per window are
+left to the persistence check (hard errors in 10 of the last 20
+windows).
+
+### Changed — receive errors count toward the error budget (detection sensitivity)
+
+`port_rcv_errors` was judged by z-score only, and a z-score against a
+clean history reads 0: a first burst of 1000 receive errors in one
+window raised nothing, and 1000 per window for three windows raised one
+DEGRADED alert while the node stayed HEALTHY. Receive errors are now
+added to the hard errors in the budget check of the link rule: more
+than 5 in a window raise DEGRADED, more than 50 CRITICAL, with the
+message "IB errors above budget". Sites whose links routinely take more
+than 5 receive errors per window will see alerts they did not see
+before. Xmit discards and rxe soft errors stay out of the budget.
 
 ### Tests — the effect of a single bad window is pinned
 
