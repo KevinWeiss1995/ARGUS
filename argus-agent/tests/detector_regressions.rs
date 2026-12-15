@@ -160,3 +160,58 @@ fn two_devices_with_the_same_port_number_do_not_mix() {
     read_counter_on(&mut p, "mlx5_1", HardwareCounter::PortRcvData(5));
     assert_eq!(p.current_metrics().ib_counter_deltas.symbol_error_delta, 3);
 }
+
+// A cable that takes a few symbol errors in every window. No single window
+// exceeds the per-window budget of 5 and the error-rate baseline adapts, so
+// before the fix this series was Degraded for 16 windows and then Healthy for
+// good while the errors carried on.
+#[test]
+fn steady_low_level_symbol_errors_stay_degraded() {
+    let mut p = pipeline();
+    let mut rcv_data = 0u64;
+    let mut symbol_errors = 0u64;
+
+    // Clean link under load.
+    for w in 0..40 {
+        rcv_data += DATA_PER_WINDOW;
+        read_counter(&mut p, HardwareCounter::PortRcvData(rcv_data));
+        read_counter(&mut p, HardwareCounter::SymbolErrors(symbol_errors));
+        let (_, state) = end_window(&mut p);
+        assert_eq!(state, HealthState::Healthy, "window {w}");
+    }
+
+    // Errors ramp 1, 2, 3, 4, 5 and then stay at 5 per window.
+    for w in 0..300u64 {
+        rcv_data += DATA_PER_WINDOW;
+        symbol_errors += (w + 1).min(5);
+        read_counter(&mut p, HardwareCounter::PortRcvData(rcv_data));
+        read_counter(&mut p, HardwareCounter::SymbolErrors(symbol_errors));
+        let (_, state) = end_window(&mut p);
+        if w >= 20 {
+            assert_eq!(
+                state,
+                HealthState::Degraded,
+                "error window {w}: a link with steady errors must stay Degraded"
+            );
+        }
+    }
+
+    // Cable replaced: errors stop, traffic continues. The node recovers.
+    let mut healthy_at = None;
+    for w in 0..80 {
+        rcv_data += DATA_PER_WINDOW;
+        read_counter(&mut p, HardwareCounter::PortRcvData(rcv_data));
+        read_counter(&mut p, HardwareCounter::SymbolErrors(symbol_errors));
+        let (_, state) = end_window(&mut p);
+        if state == HealthState::Healthy {
+            healthy_at.get_or_insert(w);
+        } else {
+            assert!(
+                healthy_at.is_none(),
+                "clean window {w}: left Healthy again after recovering"
+            );
+        }
+    }
+    let healthy_at = healthy_at.expect("node never recovered after the errors stopped");
+    assert!(healthy_at <= 40, "recovery took {healthy_at} clean windows");
+}
