@@ -4,6 +4,40 @@ All notable changes are recorded here. Versions follow semver.
 
 ## [Unreleased] — production stabilization pass
 
+### Fixed — systemd watchdog killed the daemon every 120 seconds
+
+The shipped unit sets `WatchdogSec=120`, but the agent never sent a
+keepalive, so systemd aborted and restarted `argusd` every two minutes.
+Each restart threw away the detection baselines and the health state.
+The agent now sends `WATCHDOG=1` from the main loop at half the
+configured interval. Nothing changes when it is not started by systemd.
+No unit file change is needed.
+
+### Changed — steady low-level link errors hold DEGRADED (detection sensitivity)
+
+A link taking a few hard errors in every window stayed under the
+per-window error budget, the error-rate baseline adapted to it, and the
+node went back to HEALTHY while the errors carried on.
+`RdmaLinkDegradationRule` now also raises DEGRADED when hard errors
+(symbol, link integrity, buffer overrun, remote physical) appear in at
+least 10 of the last 20 windows, whatever the count. With the default
+3 s window: errors in every window give DEGRADED after 30 s, held as
+long as they last, and HEALTHY about a minute after they stop. Errors
+in every third window, or a burst shorter than 30 s, do not trigger it.
+This condition never raises CRITICAL by itself, so it cannot drain a
+node. The alert message starts with "Sustained link errors".
+
+### Added — pipeline regression tests
+
+`argus-agent/tests/detector_regressions.rs` drives the whole pipeline
+with synthetic counter series, one reading per window: a job ending
+cleanly, traffic collapsing together with errors, two HCAs that share a
+port number, and steady low-level symbol errors.
+`argus-agent/tests/watchdog_keepalive.rs` starts the real binary and
+waits for keepalives on a notify socket. The scenario test harness no
+longer replays counter readings at HEALTHY checkpoints, which turned a
+single error into one error per window.
+
 ### Fixed — dual-rail counter aliasing (correctness)
 
 `HardwareCounterEvent` now carries the IB device name, and the
