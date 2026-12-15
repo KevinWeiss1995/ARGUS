@@ -1060,8 +1060,8 @@ indirect inference, not a direct observation.
 
 This rule models the real-world failure sequence for an InfiniBand cable:
 \textit{Nominal $\rightarrow$ Elevated Errors $\rightarrow$ Link Recovery
-$\rightarrow$ Link Down.} It is stateful, maintains three
-\texttt{RollingStats} trackers (symbol errors, receive errors, soft errors),
+$\rightarrow$ Link Down.} It is stateful, maintains two
+\texttt{RollingStats} trackers (receive errors plus xmit discards, soft errors),
 an \texttt{elevated\_windows} counter (capped at 10), and a cooldown timer.
 It uses five detection layers, checked in priority order from most severe to
 least:
@@ -1074,10 +1074,12 @@ least:
         failing link. This event precedes link-down and is the earliest
         warning of a dying cable.
   \item \textbf{Error budget exceeded}
-        ($\texttt{total\_hard\_error\_delta} > \texttt{error\_budget}$,
-        default 5 per window):
+        ($\texttt{total\_hard\_error\_delta} + \texttt{port\_rcv\_errors\_delta}
+        > \texttt{error\_budget}$, default 5 per window):
         Degraded, or Critical if $> 10\times$ budget (50). The budget is a
         per-window count, not a rate---this fires even at low throughput.
+        Receive errors count because they describe the link itself; xmit
+        discards and soft errors are congestion and retry signals and do not.
   \item \textbf{Absolute error rate ceiling} ($\geq 5$\%):
         On links with traffic, if
         $\texttt{total\_all\_errors\_delta()} / \texttt{throughput} \geq 0.05$
@@ -1085,11 +1087,16 @@ least:
         EWMA might adapt to (the ``boiling frog'' scenario). On Soft-RoCE
         devices, uses soft-error totals instead.
   \item \textbf{Rate anomaly via z-score} ($z \geq 3$ after warmup):
-        Computes $z = \max(z_\text{sym}, z_\text{rcv}, z_\text{soft})$
-        using clamped EWMA trackers. Requires $\texttt{total\_errors} > 0$.
-        Critical at $z \geq 2\times\texttt{threshold}$ (6), or after
-        $\geq 3$ consecutive elevated windows, or if the total error rate
-        $\geq 3\times$ the absolute ceiling ($15$\%).
+        Computes $z = \max(z_\text{rcv}, z_\text{soft})$
+        using clamped EWMA trackers. A z-score has no scale of its own:
+        after a clean history the second error ever reads as $z > 6$. A
+        signal is therefore judged only when it has more errors in the
+        window than the error budget (5). Critical at
+        $z \geq 2\times\texttt{threshold}$ (6) with more than $10\times$
+        the budget (50) errors, or after $\geq 3$ elevated windows. Symbol
+        errors are not judged here: past the budget layer they are within
+        the budget, and repeated small counts are caught by the persistence
+        layer.
 \end{enumerate}
 
 \paragraph{State management.}

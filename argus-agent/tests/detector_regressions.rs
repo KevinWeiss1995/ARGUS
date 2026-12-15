@@ -432,3 +432,68 @@ fn one_mild_window_changes_nothing_two_in_a_row_do() {
     let (_, states) = states_after(true, |w| if w < 2 { (6, 0, 0) } else { (0, 0, 0) });
     assert_unhealthy_run(&states, HealthState::Degraded, 11, "two mild windows");
 }
+
+// Small error counts after a clean history are not an anomaly. Before the
+// fix one error followed by two in the next window read as z = 6.3, raised
+// CRITICAL and held the node in Degraded for 14 windows.
+#[test]
+fn small_error_counts_after_a_clean_history_stay_healthy() {
+    type MakeCounter = fn(u64) -> HardwareCounter;
+    let counters: [(&str, MakeCounter); 3] = [
+        ("symbol errors", HardwareCounter::SymbolErrors),
+        ("receive errors", HardwareCounter::PortRcvErrors),
+        ("xmit discards", HardwareCounter::PortXmitDiscards),
+    ];
+    for (name, counter) in counters {
+        let mut p = pipeline();
+        let (mut rcv_data, mut errors) = (0u64, 0u64);
+        for w in 0..80u64 {
+            rcv_data += DATA_PER_WINDOW;
+            // Windows 30, 31 and 32 take 1, 2 and 3 errors.
+            if (30..33).contains(&w) {
+                errors += w - 29;
+            }
+            read_counter(&mut p, HardwareCounter::PortRcvData(rcv_data));
+            read_counter(&mut p, counter(errors));
+            let (alerts, state) = end_window(&mut p);
+            assert!(alerts.is_empty(), "{name}, window {w}: {alerts:?}");
+            assert_eq!(state, HealthState::Healthy, "{name}, window {w}");
+        }
+    }
+}
+
+// A first burst of receive errors on a clean link must be reported. Before
+// the fix 1000 receive errors in one window raised nothing: they were not
+// in the error budget, and a z-score against a clean history reads 0.
+#[test]
+fn first_burst_of_receive_errors_is_reported() {
+    let mut p = pipeline();
+    let (mut rcv_data, mut rcv_errors) = (0u64, 0u64);
+    let mut states = Vec::new();
+    for w in 0..60u64 {
+        rcv_data += DATA_PER_WINDOW;
+        if w == 30 {
+            rcv_errors += 1000;
+        }
+        read_counter(&mut p, HardwareCounter::PortRcvData(rcv_data));
+        read_counter(&mut p, HardwareCounter::PortRcvErrors(rcv_errors));
+        let (alerts, state) = end_window(&mut p);
+        if w == 30 {
+            assert!(
+                alerts
+                    .iter()
+                    .any(|a| a.kind_name() == "rdma_link_degradation"
+                        && a.severity == HealthState::Critical),
+                "burst window: {alerts:?}"
+            );
+        } else if w < 30 {
+            assert!(alerts.is_empty(), "window {w}: {alerts:?}");
+            assert_eq!(state, HealthState::Healthy, "window {w}");
+        }
+        if w >= 30 {
+            states.push(state);
+        }
+    }
+    // One severe window: Degraded for 14 windows, as for symbol errors.
+    assert_unhealthy_run(&states, HealthState::Degraded, 14, "rcv_err +1000");
+}

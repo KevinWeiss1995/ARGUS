@@ -172,6 +172,15 @@ impl DetectionRule for RdmaLatencySpikeRule {
 // `sustained_min_windows` of the last `sustained_span_windows` windows raise
 // DEGRADED, whatever the count. That layer never raises CRITICAL.
 //
+// The budget counts hard errors and receive errors (`port_rcv_errors`):
+// both say the link itself is bad. Xmit discards and soft errors are
+// congestion and retry signals; they are judged by rate only.
+//
+// A z-score has no scale of its own: after a clean history the second error
+// ever reads as z > 6. The z-score layer therefore judges a signal only when
+// it has more errors in the window than the budget, and its size alone gives
+// CRITICAL only above ten times the budget.
+//
 // Counters also say nothing once a port is down: `link_downed` moves once
 // and then every counter stands still. So the rule also reads the port
 // states. A port counts as monitored once it has been seen ACTIVE; while a
@@ -194,7 +203,6 @@ enum LinkHealthState {
 }
 
 pub struct RdmaLinkDegradationRule {
-    symbol_error_rate: RollingStats,
     rcv_error_rate: RollingStats,
     soft_error_rate: RollingStats,
     link_state: LinkHealthState,
@@ -221,7 +229,6 @@ impl RdmaLinkDegradationRule {
     #[must_use]
     pub const fn new(z_threshold: f64, error_budget: u64) -> Self {
         Self {
-            symbol_error_rate: RollingStats::with_clamp(0.1, 3.0),
             rcv_error_rate: RollingStats::with_clamp(0.1, 3.0),
             soft_error_rate: RollingStats::with_clamp(0.1, 3.0),
             link_state: LinkHealthState::Nominal,
@@ -402,20 +409,23 @@ impl RdmaLinkDegradationRule {
         let ts = metrics.window_end_ns;
 
         // --- Compute per-signal error rates (normalized by throughput) ---
+        // Symbol errors have no rate tracker: they are judged by the budget
+        // and the persistence layer.
         let throughput = (d.throughput_bytes().max(d.throughput_pkts())).max(1) as f64;
-        let sym_rate = d.symbol_error_delta as f64 / throughput;
-        let rcv_rate = (d.port_rcv_errors_delta + d.port_xmit_discards_delta) as f64 / throughput;
-        let soft_rate = d.total_soft_error_delta() as f64 / throughput;
+        let rcv_count = d
+            .port_rcv_errors_delta
+            .saturating_add(d.port_xmit_discards_delta);
+        let soft_count = d.total_soft_error_delta();
+        let rcv_rate = rcv_count as f64 / throughput;
+        let soft_rate = soft_count as f64 / throughput;
 
-        let sym_z = self.symbol_error_rate.z_score(sym_rate);
         let rcv_z = self.rcv_error_rate.z_score(rcv_rate);
         let soft_z = self.soft_error_rate.z_score(soft_rate);
 
-        self.symbol_error_rate.push(sym_rate);
         self.rcv_error_rate.push(rcv_rate);
         self.soft_error_rate.push(soft_rate);
 
-        let warmed = self.symbol_error_rate.is_warmed_up();
+        let warmed = self.rcv_error_rate.is_warmed_up();
         let error_summary = format_error_parts(d);
 
         // Recorded before any early return so every window is counted once.
@@ -458,13 +468,18 @@ impl RdmaLinkDegradationRule {
             });
         }
 
-        // --- Excessive hard errors in a single window (above budget) ---
-        let hard = d.total_hard_error_delta();
-        if hard > self.error_budget {
+        // --- Excessive errors in a single window (above budget) ---
+        // Hard errors plus receive errors. Without the receive errors a
+        // first burst of them on a clean link was not seen at all: the
+        // z-score below reads 0 against a history without variance.
+        let budgeted = d
+            .total_hard_error_delta()
+            .saturating_add(d.port_rcv_errors_delta);
+        if budgeted > self.error_budget {
             self.elevated_windows = (self.elevated_windows + 1).min(10);
             self.cooldown_remaining = self.cooldown_windows;
             self.link_state = LinkHealthState::ElevatedErrors;
-            let severity = if hard > self.error_budget * 10 {
+            let severity = if budgeted > self.error_budget.saturating_mul(10) {
                 HealthState::Critical
             } else {
                 HealthState::Degraded
@@ -479,7 +494,7 @@ impl RdmaLinkDegradationRule {
                 },
                 severity,
                 message: format!(
-                    "IB errors above budget ({hard} > {}): {error_summary}",
+                    "IB errors above budget ({budgeted} > {}): {error_summary}",
                     self.error_budget
                 ),
             });
@@ -523,27 +538,41 @@ impl RdmaLinkDegradationRule {
         }
 
         // --- Rate-based anomaly detection (layer 3: only after warmup) ---
+        // A signal is judged only when it has more errors in this window than
+        // the budget; see the note at the top of the rule.
         if warmed {
-            let max_z = sym_z.max(rcv_z).max(soft_z);
+            let budget = self.error_budget;
+            let rcv_z = if rcv_count > budget {
+                rcv_z
+            } else {
+                f64::NEG_INFINITY
+            };
+            let soft_z = if soft_count > budget {
+                soft_z
+            } else {
+                f64::NEG_INFINITY
+            };
+            let (max_z, count, signal) = if rcv_z >= soft_z {
+                (rcv_z, rcv_count, "rcv_error")
+            } else {
+                (soft_z, soft_count, "soft_error")
+            };
 
-            if max_z >= self.z_threshold && total_errors > 0 {
+            if max_z >= self.z_threshold {
                 self.elevated_windows = (self.elevated_windows + 1).min(10);
                 self.cooldown_remaining = self.cooldown_windows;
                 self.link_state = LinkHealthState::ElevatedErrors;
 
-                let severity = if max_z >= self.z_threshold * 2.0 || self.elevated_windows >= 3 {
+                let far_above_budget = count > budget.saturating_mul(10);
+                let severity = if (max_z >= self.z_threshold * 2.0 && far_above_budget)
+                    || self.elevated_windows >= 3
+                {
                     HealthState::Critical
                 } else {
                     HealthState::Degraded
                 };
 
-                let dominant = if sym_z >= rcv_z && sym_z >= soft_z {
-                    format!("symbol_error rate (z={sym_z:.1})")
-                } else if rcv_z >= soft_z {
-                    format!("rcv_error rate (z={rcv_z:.1})")
-                } else {
-                    format!("soft_error rate (z={soft_z:.1})")
-                };
+                let dominant = format!("{signal} rate (z={max_z:.1})");
 
                 return Some(Alert {
                     timestamp_ns: ts,
@@ -2249,6 +2278,125 @@ mod tests {
         for w in 0..50 {
             assert!(rule.evaluate_mut(&link_window(0)).is_none(), "window {w}");
         }
+    }
+
+    // ─── RdmaLinkDegradationRule: scale of the budget and z-score layers ───
+
+    /// A busy window (1 GB of traffic) with the error counts `edit` sets.
+    fn busy_window(edit: impl FnOnce(&mut IbCounterDeltas)) -> AggregatedMetrics {
+        let mut deltas = IbCounterDeltas {
+            port_rcv_data_delta: 250_000_000,
+            ..Default::default()
+        };
+        edit(&mut deltas);
+        AggregatedMetrics {
+            ib_counter_deltas: deltas,
+            ..Default::default()
+        }
+    }
+
+    /// A rule that has seen 30 busy windows without any error.
+    fn rule_with_clean_history() -> RdmaLinkDegradationRule {
+        let mut rule = RdmaLinkDegradationRule::default();
+        for _ in 0..30 {
+            assert!(rule.evaluate_mut(&busy_window(|_| {})).is_none());
+        }
+        rule
+    }
+
+    #[test]
+    fn link_degradation_small_counts_after_clean_history_do_not_alert() {
+        // Before the fix "1, then 2" read as z = 6.3 and raised CRITICAL,
+        // for every one of these signals.
+        type Set = fn(&mut IbCounterDeltas, u64);
+        let signals: [(&str, Set); 4] = [
+            ("symbol errors", |d, n| d.symbol_error_delta = n),
+            ("receive errors", |d, n| d.port_rcv_errors_delta = n),
+            ("xmit discards", |d, n| d.port_xmit_discards_delta = n),
+            ("soft errors", |d, n| d.rxe_seq_error_delta = n),
+        ];
+        for (name, set) in signals {
+            let mut rule = rule_with_clean_history();
+            for n in [1, 2, 3, 0, 0, 5] {
+                let alert = rule.evaluate_mut(&busy_window(|d| set(d, n)));
+                assert!(alert.is_none(), "{name} +{n}: {alert:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn link_degradation_z_score_critical_needs_ten_times_the_budget() {
+        // 3 discards, then a jump. The z-score is above 6 in every case; the
+        // count decides between DEGRADED and CRITICAL.
+        let cases = [
+            (8, HealthState::Degraded),
+            (50, HealthState::Degraded),
+            (51, HealthState::Critical),
+            (800, HealthState::Critical),
+        ];
+        for (discards, want) in cases {
+            let mut rule = rule_with_clean_history();
+            assert!(rule
+                .evaluate_mut(&busy_window(|d| d.port_xmit_discards_delta = 3))
+                .is_none());
+            let alert = rule
+                .evaluate_mut(&busy_window(|d| d.port_xmit_discards_delta = discards))
+                .unwrap_or_else(|| panic!("{discards} discards after 3 is an anomaly"));
+            assert!(
+                alert.message.starts_with("Error rate anomaly"),
+                "{}",
+                alert.message
+            );
+            assert_eq!(alert.severity, want, "{discards} discards");
+        }
+    }
+
+    #[test]
+    fn link_degradation_receive_errors_count_toward_the_budget() {
+        // The first receive errors ever on a clean link. Before the fix none
+        // of these raised anything.
+        let cases = [
+            (5, None),
+            (6, Some(HealthState::Degraded)),
+            (50, Some(HealthState::Degraded)),
+            (51, Some(HealthState::Critical)),
+            (1000, Some(HealthState::Critical)),
+        ];
+        for (rcv_errors, want) in cases {
+            let mut rule = rule_with_clean_history();
+            let alert = rule.evaluate_mut(&busy_window(|d| d.port_rcv_errors_delta = rcv_errors));
+            assert_eq!(
+                alert.as_ref().map(|a| a.severity),
+                want,
+                "rcv_err +{rcv_errors}"
+            );
+            if let Some(alert) = alert {
+                assert!(
+                    alert.message.starts_with("IB errors above budget"),
+                    "{}",
+                    alert.message
+                );
+            }
+        }
+
+        // Symbol errors and receive errors add up.
+        let mut rule = rule_with_clean_history();
+        let alert = rule
+            .evaluate_mut(&busy_window(|d| {
+                d.symbol_error_delta = 3;
+                d.port_rcv_errors_delta = 3;
+            }))
+            .expect("3 + 3 is above the budget of 5");
+        assert_eq!(alert.severity, HealthState::Degraded);
+        assert!(alert.message.contains("(6 > 5)"), "{}", alert.message);
+
+        // Xmit discards are a congestion signal and stay out of the budget.
+        let mut rule = rule_with_clean_history();
+        let alert = rule.evaluate_mut(&busy_window(|d| {
+            d.symbol_error_delta = 3;
+            d.port_xmit_discards_delta = 3;
+        }));
+        assert!(alert.is_none(), "{alert:?}");
     }
 
     // ─── ThroughputDropRule: corroboration tests ─────────────────────────
