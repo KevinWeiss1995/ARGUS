@@ -2,6 +2,19 @@
 
 All notable changes are recorded here. Versions follow semver.
 
+## [Unreleased]
+
+### Tests — the effect of a single bad window is pinned
+
+No behaviour change. One window with a Critical-level link alert (a
+link retrain, a link flap, a burst of errors) puts the node in DEGRADED
+for 14 windows (22 on an idle link) and never in CRITICAL; one window
+with a DEGRADED-level alert changes nothing, two in a row give
+DEGRADED. This was reviewed and kept as intended. Regression tests now
+fix these numbers, and the `StateMachineConfig` comment and the
+detection analysis say that the entry dwell is counted on the smoothed
+score.
+
 ## [0.1.11] — 2026-12-14
 
 ### Changed — per-port counter series carry their own port (metric values)

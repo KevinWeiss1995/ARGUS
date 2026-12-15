@@ -122,12 +122,22 @@ impl Default for SmoothedHealthScore {
 // ---------------------------------------------------------------------------
 
 /// State machine configuration thresholds.
+///
+/// All thresholds and window counts apply to the effective score, that is
+/// after `SmoothedHealthScore`, not to the score of a single window. With the
+/// defaults the peak-hold keeps one window scored 0.55 (a Critical-level
+/// alert) above `degrade_enter` for four windows, so that one window is
+/// enough to enter Degraded, for 14 windows. It is not enough for Critical,
+/// and one window scored 0.30 (a Degraded-level alert) changes nothing.
+/// `tests/detector_regressions.rs` pins these numbers.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct StateMachineConfig {
     pub degrade_enter: f64,
     pub degrade_exit: f64,
     pub critical_enter: f64,
     pub critical_exit: f64,
+    /// Consecutive windows the effective score must stay at or above an
+    /// enter threshold. See the note on the struct.
     pub enter_windows: u32,
     pub exit_windows: u32,
     pub recover_windows: u32,

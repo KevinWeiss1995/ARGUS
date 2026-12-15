@@ -332,3 +332,103 @@ fn port_that_was_never_active_is_ignored() {
         assert_eq!(state, HealthState::Healthy, "window {w}");
     }
 }
+
+/// What one bad window, or two, does to the state. The link is healthy for
+/// 30 windows, then `bad` gives the increments of (symbol errors, link error
+/// recovery, link downed) for each of the following 60 windows.
+/// Returns the alerts of the first bad window and the state after each of
+/// the 60 windows.
+fn states_after(
+    busy: bool,
+    bad: impl Fn(u64) -> (u64, u64, u64),
+) -> (Vec<Alert>, Vec<HealthState>) {
+    let mut p = pipeline();
+    let (mut rcv_data, mut symbol, mut recovery, mut downed) = (0u64, 0u64, 0u64, 0u64);
+    let mut first_alerts = Vec::new();
+    let mut states = Vec::new();
+    for w in 0..90u64 {
+        if busy {
+            rcv_data += DATA_PER_WINDOW;
+        }
+        if w >= 30 {
+            let (s, r, d) = bad(w - 30);
+            symbol += s;
+            recovery += r;
+            downed += d;
+        }
+        read_counter(&mut p, HardwareCounter::PortRcvData(rcv_data));
+        read_counter(&mut p, HardwareCounter::SymbolErrors(symbol));
+        read_counter(&mut p, HardwareCounter::LinkErrorRecovery(recovery));
+        read_counter(&mut p, HardwareCounter::LinkDowned(downed));
+        let (alerts, state) = end_window(&mut p);
+        if w < 30 {
+            assert!(alerts.is_empty(), "healthy window {w}: {alerts:?}");
+            assert_eq!(state, HealthState::Healthy, "healthy window {w}");
+        } else {
+            if w == 30 {
+                first_alerts = alerts;
+            }
+            states.push(state);
+        }
+    }
+    (first_alerts, states)
+}
+
+/// `count` windows of `state`, the first one at index 1, Healthy otherwise.
+fn assert_unhealthy_run(states: &[HealthState], state: HealthState, count: usize, case: &str) {
+    for (w, got) in states.iter().enumerate() {
+        let want = if (1..=count).contains(&w) {
+            state
+        } else {
+            HealthState::Healthy
+        };
+        assert_eq!(*got, want, "{case}: window {w} of {states:?}");
+    }
+}
+
+// One window with a Critical-level link alert (a link retrain, a link flap,
+// a burst of errors) is a real event, and its alert lasts one window only.
+// The node is Degraded for the next 14 windows so that the event stays
+// visible, and it never reaches Critical. This is intended (owner's decision,
+// 2026-12-14). The numbers follow from the score smoothing and the state
+// machine defaults: a test failure here means detection sensitivity changed.
+#[test]
+fn one_severe_window_is_degraded_for_a_while_never_critical() {
+    let cases: [(&str, (u64, u64, u64)); 3] = [
+        ("link_error_recovery +1", (0, 1, 0)),
+        ("link_downed +1", (0, 0, 1)),
+        ("symbol_error +500", (500, 0, 0)),
+    ];
+    for (case, increments) in cases {
+        let (alerts, states) = states_after(true, |w| if w == 0 { increments } else { (0, 0, 0) });
+        assert!(
+            alerts.iter().any(|a| a.severity == HealthState::Critical),
+            "{case}: {alerts:?}"
+        );
+        assert_unhealthy_run(&states, HealthState::Degraded, 14, case);
+    }
+
+    // On an idle link the score is carried forward while there is no IB
+    // signal, so the same event is held longer.
+    let (_, states) = states_after(false, |w| if w == 0 { (0, 1, 0) } else { (0, 0, 0) });
+    assert_unhealthy_run(&states, HealthState::Degraded, 22, "idle link");
+}
+
+// One window with a Degraded-level alert does not change the state: that
+// takes a second bad window.
+#[test]
+fn one_mild_window_changes_nothing_two_in_a_row_do() {
+    let (alerts, states) = states_after(true, |w| if w == 0 { (6, 0, 0) } else { (0, 0, 0) });
+    assert!(
+        alerts.iter().any(|a| a.severity == HealthState::Degraded),
+        "{alerts:?}"
+    );
+    assert!(
+        !alerts.iter().any(|a| a.severity == HealthState::Critical),
+        "{alerts:?}"
+    );
+    assert_unhealthy_run(&states, HealthState::Degraded, 0, "one mild window");
+
+    let (_, states) = states_after(true, |w| if w < 2 { (6, 0, 0) } else { (0, 0, 0) });
+    assert_unhealthy_run(&states, HealthState::Degraded, 11, "two mild windows");
+}

@@ -186,7 +186,11 @@ Before reading further, the following terms appear throughout this document:
     $\rightarrow$ Degraded). Requires sustained evidence, not a single high
     score.
   \item[Dwell] The number of consecutive windows that a condition must hold
-    before a transition occurs.
+    before a transition occurs. The condition is on the effective score, so
+    one window with a Critical-level alert (raw score 0.55) is enough to
+    enter Degraded: the peak-hold keeps the effective score above 0.30 for
+    four windows. The node is then Degraded for 14 windows and never reaches
+    Critical. One window with a Degraded-level alert (0.30) changes nothing.
 \end{description}
 \end{defbox}
 
