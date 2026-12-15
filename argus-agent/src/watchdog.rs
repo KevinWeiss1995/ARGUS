@@ -80,7 +80,7 @@ impl Watchdog {
 
     /// Watchdog that never sends anything.
     #[must_use]
-    pub fn disabled() -> Self {
+    pub const fn disabled() -> Self {
         Self {
             link: None,
             interval: Duration::ZERO,
@@ -90,7 +90,7 @@ impl Watchdog {
     }
 
     #[must_use]
-    pub fn is_enabled(&self) -> bool {
+    pub const fn is_enabled(&self) -> bool {
         self.link.is_some()
     }
 
