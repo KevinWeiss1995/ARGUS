@@ -2,7 +2,21 @@
 
 All notable changes are recorded here. Versions follow semver.
 
-## [Unreleased]
+## [0.1.11] — 2026-12-14
+
+### Changed — per-port counter series carry their own port (metric values)
+
+Every `argus_ib_*_delta` and `argus_ib_throughput_*` series was set
+from the node-wide totals, once per discovered port. On a node with
+more than one port all `{device,port}` series therefore showed the same
+sum, a `sum()` over them counted the node once per port, and a rule
+such as `argus_ib_link_downed_delta > 0` fired for every port of the
+node. Each series now carries only the values of its own port; summing
+over the ports of a node gives the node total. Metric names and labels
+are unchanged, and nodes with a single port export the same values as
+before. A discovered port none of whose counters could be read in a
+window is exported as zeros. Detection is not affected: the rules still
+evaluate the node-wide totals.
 
 ### Changed — a port that stays down keeps the node unhealthy (detection sensitivity)
 

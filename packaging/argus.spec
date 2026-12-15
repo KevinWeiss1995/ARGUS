@@ -3,7 +3,7 @@
 
 # Version + release are overridable via rpmbuild --define so build-rpm.sh
 # can rebuild a single spec for multiple tags without editing the file.
-%{!?_version: %define _version 0.1.10}
+%{!?_version: %define _version 0.1.11}
 %{!?_release: %define _release 1}
 
 # Disable rpmbuild's automatic -debuginfo / -debugsource subpackage
